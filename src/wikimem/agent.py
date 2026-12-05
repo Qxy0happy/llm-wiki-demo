@@ -18,12 +18,11 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .cache_manager import build_static_prefix, visible_texts
-from .config import RAW_DIR, env_api_key, env_model_name, trace_path
+from .config import RAW_DIR, trace_path
 from .errors import (
     DuplicateIdError,
     InputError,
     InternalError,
-    MissingCredentialError,
     StaleMetricsError,
     ToolError,
 )
@@ -51,7 +50,12 @@ from .models import (
     TraceEvent,
     ZeroHopDecision,
 )
-from .retrieval import EmbeddingTable, build_seed_recall, load_mock_embeddings
+from .retrieval import (
+    EmbeddingTable,
+    build_seed_recall,
+    load_mock_embeddings,
+    load_real_embeddings,
+)
 from .tokenizer import clip, norm, one_line, tokenize
 
 _LOGGER = logging.getLogger("wikimem.agent")
@@ -917,20 +921,15 @@ def _require_metrics(workspace: Path, pages: Sequence[Page]) -> GraphMetrics:
     return metrics
 
 
-def _require_credentials(config: Config) -> None:
-    if env_api_key() is None:
-        raise MissingCredentialError(
-            "OPENAI_API_KEY is required for real-mode query",
-            code="missing_api_key",
-            hint="set OPENAI_API_KEY or pass --mock",
-        )
-    if env_model_name() is None:
-        raise MissingCredentialError(
-            "MODEL_NAME is required for real-mode query",
-            code="missing_api_key",
-            hint="set MODEL_NAME or pass --mock",
-        )
-    raise InternalError("real-mode query is not available in this build")
+def _trace_cache(prefix: StaticPrefix, prompt_cache: dict[str, Any]) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "prefix_sha256": prefix.sha256,
+        "prefix_bytes": prefix.bytes,
+        "l0_ids": list(prefix.l0_ids),
+        "l1_ids": list(prefix.l1_ids),
+    }
+    payload.update(prompt_cache)
+    return payload
 
 
 def run_query(
@@ -941,12 +940,15 @@ def run_query(
     top_n: int,
     strict: bool = False,
     no_trace: bool = False,
+    adapter: Any | None = None,
 ) -> QueryResult:
-    """Run ``wikimem query`` through the deterministic mock pipeline."""
+    """Run ``wikimem query``; mock mode is fully client-free."""
 
     workspace = Path(workspace)
-    if not config.mock:
-        _require_credentials(config)
+    if not config.mock and adapter is None:
+        from .llm import create_adapter
+
+        adapter = create_adapter(config)
 
     started = time.perf_counter()
     scan = scan_wiki(workspace)
@@ -957,17 +959,91 @@ def run_query(
         )
     pages = sorted(scan.pages, key=lambda page: page.id)
     metrics = _require_metrics(workspace, pages)
-    embeddings = load_mock_embeddings(workspace, pages)
+    if config.mock:
+        embeddings = load_mock_embeddings(workspace, pages)
+    else:
+        embeddings = load_real_embeddings(workspace, pages, config)
     prefix = build_static_prefix(pages, metrics, config)
 
     tokens = list(dict.fromkeys(tokenize(query)))
     gate = zero_hop_gate(query, prefix.l1_ids, pages, config, l0_ids=prefix.l0_ids)
-    cache = {
-        "prefix_sha256": prefix.sha256,
-        "prefix_bytes": prefix.bytes,
-        "l0_ids": list(prefix.l0_ids),
-        "l1_ids": list(prefix.l1_ids),
-    }
+    cache = _trace_cache(
+        prefix,
+        {
+            "mode": "mock",
+            "explicit": False,
+            "degraded": False,
+            "hit": None,
+            "skipped": None,
+        },
+    )
+
+    if not config.mock:
+        assert adapter is not None
+        answer_started = time.perf_counter()
+        chat = adapter.chat(
+            [
+                {"role": "system", "content": prefix.text},
+                {"role": "user", "content": query},
+            ],
+            prefix_tokens_est=prefix.protocol_tokens_est
+            + prefix.l0_tokens_est
+            + prefix.l1_tokens_est,
+        )
+        answer = chat.text
+        answer_ms = (time.perf_counter() - answer_started) * 1000.0
+        citation = check_citations(
+            answer, list(prefix.l1_ids), [page.id for page in pages]
+        )
+        timings = {
+            "prefetch": 0.0,
+            "seed_recall": 0.0,
+            "ppr": 0.0,
+            "listwise": 0.0,
+            "reads": 0.0,
+            "answer": answer_ms,
+            "total": (time.perf_counter() - started) * 1000.0,
+        }
+        trace = TraceEvent(
+            schema="wikimem.query_trace",
+            trace_version=1,
+            mode="real",
+            query=query,
+            query_sha256=_sha256_text(query),
+            tokens=tokens,
+            n_tokens=len(tokens),
+            zero_hop=True,
+            hop=0,
+            zero_hop_gate=None,
+            seed_recall=None,
+            ppr_ranking=None,
+            cards=[],
+            cache=_trace_cache(prefix, chat.prompt_cache.to_dict()),
+            card_total=0,
+            card_truncated=False,
+            listwise=None,
+            reads=[],
+            tool_calls={
+                "total": 0,
+                "prefetch_candidates": 0,
+                "read_wiki_pages": 0,
+                "read_raw_source": 0,
+            },
+            tool_rounds=0,
+            read_rounds=0,
+            citation=citation,
+            answer_sha256=_sha256_text(answer),
+            answer_chars=len(answer),
+            status="ok",
+            forced_reason=None,
+            error=None,
+            timing_ms=timings,
+            decision_sha256="",
+        )
+        trace = replace(trace, decision_sha256=decision_hash(trace))
+        if not no_trace:
+            write_trace(workspace, config, trace)
+        return QueryResult(answer=answer, trace=trace, status=trace.status)
 
     if gate.eligible and gate.page_id is not None:
         page_by_id = {page.id: page for page in pages}

@@ -66,6 +66,7 @@ from .models import (
 from .retrieval import (
     build_mock_embeddings,
     ensure_mock_embeddings,
+    ensure_real_embeddings,
     load_mock_embeddings,
 )
 from .tokenizer import clip, one_line
@@ -127,16 +128,21 @@ def _wiki_has_entries(workspace: Path) -> bool:
     return False
 
 
-def _require_real_embeddings() -> None:
-    if env_api_key() is None:
-        raise MissingCredentialError(
-            "OPENAI_API_KEY is required for real-mode indexing",
-            hint="set OPENAI_API_KEY or pass --mock",
-        )
-    raise InternalError("real-mode embeddings are not available in this build")
+def _require_real_embeddings(config: Config, adapter: Any | None) -> Any:
+    if adapter is not None:
+        return adapter
+    from .llm import create_adapter
+
+    return create_adapter(config, require_model=False)
 
 
-def run_index(*, workspace: Path, config: Config, top_n: int) -> IndexReport:
+def run_index(
+    *,
+    workspace: Path,
+    config: Config,
+    top_n: int,
+    adapter: Any | None = None,
+) -> IndexReport:
     workspace = Path(workspace)
     scan = scan_wiki(workspace)
     if scan.duplicate_ids:
@@ -150,8 +156,7 @@ def run_index(*, workspace: Path, config: Config, top_n: int) -> IndexReport:
             code="no_valid_pages",
             hint="fix the skipped pages or remove them from wiki/",
         )
-    if not config.mock:
-        _require_real_embeddings()
+    real_adapter = None if config.mock else _require_real_embeddings(config, adapter)
 
     metrics, graph = compute_graph_metrics(
         scan.pages,
@@ -160,7 +165,10 @@ def run_index(*, workspace: Path, config: Config, top_n: int) -> IndexReport:
         content_digest=scan.content_digest,
     )
     write_graph_metrics(workspace, metrics)
-    embeddings = ensure_mock_embeddings(workspace, scan.pages)
+    if config.mock:
+        embeddings = ensure_mock_embeddings(workspace, scan.pages)
+    else:
+        embeddings = ensure_real_embeddings(workspace, scan.pages, real_adapter, config)
     prefix = build_static_prefix(scan.pages, metrics, config)
     cache = cache_section(prefix, config.cache)
 
@@ -444,6 +452,7 @@ def _require_real_ingest_credentials() -> None:
     if env_model_name() is None:
         raise MissingCredentialError(
             "MODEL_NAME is required for real-mode ingest",
+            code="missing_model",
             hint="set MODEL_NAME or pass --mock",
         )
     raise InternalError("real-mode ingest is not available in this build")
@@ -1770,6 +1779,7 @@ def _require_semantic_credentials() -> None:
     if env_model_name() is None:
         raise MissingCredentialError(
             "MODEL_NAME is required for --semantic",
+            code="missing_model",
             hint="set MODEL_NAME",
         )
 
@@ -1837,6 +1847,7 @@ def run_lint(
     periphery: bool = False,
     semantic: bool = False,
     auditor: SemanticAuditor | None = None,
+    adapter: Any | None = None,
 ) -> LintReport:
     workspace = Path(workspace)
     scan = scan_wiki(workspace)
@@ -1897,7 +1908,12 @@ def run_lint(
             else:
                 _require_semantic_credentials()
                 if auditor is None:
-                    raise InternalError("semantic audit is not available in this build")
+                    from .llm import build_semantic_auditor, create_adapter
+
+                    semantic_adapter = (
+                        adapter if adapter is not None else create_adapter(config)
+                    )
+                    auditor = build_semantic_auditor(semantic_adapter)
                 findings.extend(
                     _semantic_findings(
                         scan,

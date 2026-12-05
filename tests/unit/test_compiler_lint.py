@@ -7,7 +7,7 @@ import pytest
 
 from wikimem.compiler import run_index, run_lint, validate_semantic_findings
 from wikimem.config import load_config
-from wikimem.errors import InternalError, MissingCredentialError
+from wikimem.errors import MissingCredentialError
 from wikimem.models import LintFinding, Page, SourceRef
 
 SEVERITY = {"fatal": 0, "error": 1, "warning": 2, "info": 3}
@@ -571,7 +571,7 @@ def test_lint_semantic_duplicate_skips_no_graph(
     assert report.graph["graph_available"] is False
 
 
-def test_lint_semantic_real_without_adapter_is_internal(
+def test_lint_semantic_real_uses_injected_adapter(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     workspace = fixture_workspace(tmp_path)
@@ -579,14 +579,20 @@ def test_lint_semantic_real_without_adapter_is_internal(
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     monkeypatch.setenv("MODEL_NAME", "test-model")
 
-    with pytest.raises(InternalError) as error:
-        run_lint(
-            workspace=workspace,
-            config=make_config(workspace, mock=False),
-            top_n=20,
-            semantic=True,
-        )
-    assert error.value.exit_code == 4
+    class FakeAdapter:
+        def chat(self, messages, *, prefix_tokens_est=None):
+            from wikimem.llm import ChatResult, PromptCacheMetadata
+
+            return ChatResult("[]", PromptCacheMetadata())
+
+    report = run_lint(
+        workspace=workspace,
+        config=make_config(workspace, mock=False),
+        top_n=20,
+        semantic=True,
+        adapter=FakeAdapter(),
+    )
+    assert report.params["semantic"] == "enabled"
 
 
 def test_lint_semantic_page_failure_is_warning(
@@ -656,9 +662,7 @@ def test_lint_combined_fixture_orders_fatal_error_warning(tmp_path: Path) -> Non
         sources=[source],
     )
 
-    report = run_lint(
-        workspace=tmp_path, config=make_config(tmp_path), top_n=0
-    )
+    report = run_lint(workspace=tmp_path, config=make_config(tmp_path), top_n=0)
 
     assert report.summary == {"fatal": 1, "error": 1, "warning": 1, "info": 0}
     assert codes(report) == ["duplicate_id", "missing_sources", "dead_link"]
