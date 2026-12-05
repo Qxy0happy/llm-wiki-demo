@@ -1,15 +1,17 @@
 """Command orchestration for ``index``, ``ingest``, ``lint``, and ``status``.
 
-``index`` is complete; the other commands still raise an internal error until
-their owning changes land.
+``index`` and ``status`` are complete; ``ingest``/``lint`` still raise an
+internal error until their owning changes land.
 """
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
+from typing import Any
 
 from .cache_manager import build_static_prefix, cache_section
-from .config import WIKI_DIR, env_api_key
+from .config import WIKI_DIR, effective_status_config, env_api_key
 from .errors import (
     DataError,
     DuplicateIdError,
@@ -17,20 +19,26 @@ from .errors import (
     MissingCredentialError,
 )
 from .graph_engine import (
+    build_graph,
     compute_graph_metrics,
     count_components,
+    read_graph_metrics,
     scan_wiki,
     write_graph_metrics,
 )
 from .models import (
+    ROLE_CORE,
+    ROLE_MOC,
     Config,
+    GraphMetrics,
     IndexReport,
     IngestReport,
     LintReport,
-    ROLE_CORE,
-    ROLE_MOC,
+    ScanResult,
 )
 from .retrieval import ensure_mock_embeddings
+
+_CACHE_LOGGER = logging.getLogger("wikimem.cache")
 
 
 def _wiki_has_entries(workspace: Path) -> bool:
@@ -127,7 +135,7 @@ def run_index(*, workspace: Path, config: Config, top_n: int) -> IndexReport:
         embeddings=embeddings.to_dict(),
         cache={
             "l0_entries": cache["l0"]["entries"],
-            "l1_pages": cache["l1"]["pages"],
+            "l1_pages": len(cache["l1"]["pages"]),
             "prefix_sha256": cache["prefix"]["sha256"],
             "prefix_bytes": cache["prefix"]["bytes"],
             "prefix_tokens_est": cache["prefix"]["tokens_est"],
@@ -135,6 +143,117 @@ def run_index(*, workspace: Path, config: Config, top_n: int) -> IndexReport:
         warnings=warnings,
         skipped=list(scan.skipped),
     )
+
+
+def _ranked_top(scores: dict[str, float], top_n: int) -> list[dict[str, Any]]:
+    ranked = sorted(scores.items(), key=lambda item: (-item[1], item[0]))
+    if top_n > 0:
+        ranked = ranked[:top_n]
+    return [{"id": node, "score": score} for node, score in ranked]
+
+
+def _metrics_match(metrics: GraphMetrics | None, scan: ScanResult) -> bool:
+    """True when the on-disk metrics cover exactly the scanned pages."""
+
+    if metrics is None:
+        return False
+    ids = {page.id for page in scan.pages}
+    return (
+        metrics.pagerank_alpha == 0.15
+        and metrics.content_digest == scan.content_digest
+        and set(metrics.pagerank) == ids
+        and set(metrics.node_role) == ids
+        and set(metrics.hits_hub) == ids
+        and set(metrics.hits_auth) == ids
+    )
+
+
+def run_status(*, workspace: Path, config: Config, top_n: int) -> dict[str, Any]:
+    """Build the read-only ``status`` report (section 5.7).
+
+    Missing, stale, or damaged metrics are recomputed in memory and reported
+    through ``cache.stale``; nothing under ``.wikimem`` is written.
+    """
+
+    workspace = Path(workspace)
+    scan = scan_wiki(workspace)
+    if scan.duplicate_ids:
+        raise DuplicateIdError(
+            "duplicate page id: " + ", ".join(scan.duplicate_ids),
+            hint="give every page a unique id and filename stem",
+        )
+
+    graph = build_graph([page.id for page in scan.pages], scan.edges)
+    bidirectional = sum(len(neighbors) for neighbors in graph.bidir_neighbors) // 2
+
+    metrics = read_graph_metrics(workspace)
+    stale = False
+    if (metrics is not None or scan.pages) and not _metrics_match(metrics, scan):
+        metrics, _ = compute_graph_metrics(
+            scan.pages,
+            scan.edges,
+            wiki_state_hash=scan.wiki_state_hash,
+            content_digest=scan.content_digest,
+        )
+        stale = True
+
+    roles = {ROLE_MOC: 0, ROLE_CORE: 0}
+    if metrics is not None:
+        for page in scan.pages:
+            role = metrics.node_role.get(page.id)
+            if role is not None:
+                roles[role] = roles.get(role, 0) + 1
+
+    prefix = build_static_prefix(scan.pages, metrics, config)
+    cache = cache_section(prefix, config.cache)
+    cache["stale"] = stale
+    if stale:
+        _CACHE_LOGGER.warning(
+            "graph metrics are stale; run 'wikimem index' to refresh them"
+        )
+
+    alpha = (
+        metrics.pagerank_alpha if metrics is not None else config.graph.pagerank_alpha
+    )
+    return {
+        "schema_version": 1,
+        "mock": config.mock,
+        "workspace": str(workspace),
+        "graph": {
+            "nodes": len(graph.ids),
+            "edges_directed": len(graph.edges),
+            "edges_bidirectional": bidirectional,
+            "isolated": sum(1 for degree in graph.degrees if degree == 0),
+            "dead_links": len(scan.dead_links),
+            "components": count_components(graph),
+        },
+        "hits": {
+            "converged": metrics.hits_converged if metrics is not None else True,
+            "iterations": metrics.hits_iterations if metrics is not None else 0,
+            "degenerate": metrics.hits_degenerate if metrics is not None else True,
+            "roles": roles,
+        },
+        "graph_metrics": {
+            "pagerank": {
+                "alpha": alpha,
+                "top": _ranked_top(metrics.pagerank, top_n)
+                if metrics is not None
+                else [],
+            },
+            "hub": {
+                "top": _ranked_top(metrics.hits_hub, top_n)
+                if metrics is not None
+                else [],
+            },
+            "authority": {
+                "top": _ranked_top(metrics.hits_auth, top_n)
+                if metrics is not None
+                else [],
+            },
+        },
+        "cache": cache,
+        "config": effective_status_config(config),
+    }
 
 
 def run_ingest(*, workspace: Path, config: Config, raw_file: str) -> IngestReport:

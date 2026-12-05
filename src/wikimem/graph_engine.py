@@ -722,3 +722,129 @@ def write_graph_metrics(workspace: Path, metrics: GraphMetrics) -> Path:
     except OSError:
         raise InternalError("cannot write graph metrics", code="write_failed") from None
     return path
+
+
+def _float_mapping(value: Any) -> dict[str, float] | None:
+    if not isinstance(value, dict):
+        return None
+    mapping: dict[str, float] = {}
+    for key, item in value.items():
+        if not isinstance(key, str) or isinstance(item, bool):
+            return None
+        if not isinstance(item, (int, float)):
+            return None
+        mapping[key] = float(item)
+    return mapping
+
+
+def _int_mapping(value: Any) -> dict[str, int] | None:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        return None
+    mapping: dict[str, int] = {}
+    for key, item in value.items():
+        if (
+            not isinstance(key, str)
+            or isinstance(item, bool)
+            or not isinstance(item, int)
+        ):
+            return None
+        mapping[key] = item
+    return mapping
+
+
+def _str_mapping(value: Any) -> dict[str, str] | None:
+    if not isinstance(value, dict):
+        return None
+    mapping: dict[str, str] = {}
+    for key, item in value.items():
+        if not isinstance(key, str) or not isinstance(item, str):
+            return None
+        mapping[key] = item
+    return mapping
+
+
+def _int_field(data: dict[str, Any], key: str) -> int | None:
+    value = data.get(key)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _bool_field(data: dict[str, Any], key: str) -> bool | None:
+    value = data.get(key)
+    if not isinstance(value, bool):
+        return None
+    return value
+
+
+def read_graph_metrics(workspace: Path) -> GraphMetrics | None:
+    """Load ``graph_metrics.json``, returning ``None`` when missing or damaged.
+
+    Alias keys (``global_pagerank``/``hub``/``authority``) are accepted on read
+    exactly as the spec requires; the canonical names win when both exist.
+    """
+
+    path = Path(workspace) / METRICS_FILE
+    try:
+        data = json.loads(path.read_bytes().decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("schema_version") != SCHEMA_VERSION:
+        return None
+
+    pagerank = _float_mapping(data.get("pagerank", data.get("global_pagerank")))
+    hits_hub = _float_mapping(data.get("hits_hub", data.get("hub")))
+    hits_auth = _float_mapping(data.get("hits_auth", data.get("authority")))
+    node_role = _str_mapping(data.get("node_role"))
+    degrees = _int_mapping(data.get("degrees"))
+    in_degrees = _int_mapping(data.get("in_degrees"))
+    out_degrees = _int_mapping(data.get("out_degrees"))
+    alpha = data.get("pagerank_alpha")
+    content_digest = data.get("content_digest")
+    wiki_state_hash = data.get("wiki_state_hash", "")
+    pagerank_iterations = _int_field(data, "pagerank_iterations")
+    pagerank_converged = _bool_field(data, "pagerank_converged")
+    hits_iterations = _int_field(data, "hits_iterations")
+    hits_converged = _bool_field(data, "hits_converged")
+    hits_degenerate = _bool_field(data, "hits_degenerate")
+    if (
+        pagerank is None
+        or hits_hub is None
+        or hits_auth is None
+        or node_role is None
+        or degrees is None
+        or in_degrees is None
+        or out_degrees is None
+        or isinstance(alpha, bool)
+        or not isinstance(alpha, (int, float))
+        or not isinstance(content_digest, str)
+        or not isinstance(wiki_state_hash, str)
+        or pagerank_iterations is None
+        or pagerank_converged is None
+        or hits_iterations is None
+        or hits_converged is None
+        or hits_degenerate is None
+    ):
+        return None
+    return GraphMetrics(
+        pagerank=pagerank,
+        hits_hub=hits_hub,
+        hits_auth=hits_auth,
+        node_role=node_role,
+        degrees=degrees,
+        in_degrees=in_degrees,
+        out_degrees=out_degrees,
+        wiki_state_hash=wiki_state_hash,
+        content_digest=content_digest,
+        schema_version=SCHEMA_VERSION,
+        pagerank_alpha=float(alpha),
+        pagerank_iterations=pagerank_iterations,
+        pagerank_converged=pagerank_converged,
+        hits_iterations=hits_iterations,
+        hits_converged=hits_converged,
+        hits_degenerate=hits_degenerate,
+    )

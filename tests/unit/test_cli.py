@@ -147,7 +147,7 @@ def test_empty_status_json_shape(tmp_path: Path) -> None:
     }
     cache = payload["cache"]
     assert cache["l0"]["entries"] == 0 and cache["l0"]["ids"] == []
-    assert cache["l1"]["pages"] == 0
+    assert cache["l1"]["pages"] == []
     assert cache["stale"] is False
     assert cache["zero_hop_version"] == "zhg1"
     assert cache["prefix"]["sha256"]
