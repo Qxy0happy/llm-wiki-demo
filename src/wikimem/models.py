@@ -465,6 +465,8 @@ class ScanResult:
     duplicate_ids: list[NodeID] = field(default_factory=list)
     wiki_state_hash: str = ""
     content_digest: str = ""
+    edges: list[tuple[NodeID, NodeID]] = field(default_factory=list)
+    alias_shadowed: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -474,6 +476,8 @@ class ScanResult:
             "duplicate_ids": list(self.duplicate_ids),
             "wiki_state_hash": self.wiki_state_hash,
             "content_digest": self.content_digest,
+            "edges": [[source, target] for source, target in self.edges],
+            "alias_shadowed": list(self.alias_shadowed),
         }
 
 
@@ -601,6 +605,7 @@ class EmbeddingLoadResult:
     mode: str = "mock"
     model: str = "mock-tf-v1"
     dim: int = 0
+    rows: int = 0
     rebuilt: bool = False
     reason: str | None = None
 
@@ -609,6 +614,7 @@ class EmbeddingLoadResult:
             "mode": self.mode,
             "model": self.model,
             "dim": self.dim,
+            "rows": self.rows,
             "rebuilt": self.rebuilt,
             "reason": self.reason,
         }
@@ -628,8 +634,9 @@ class IndexReport:
     hits: dict[str, Any] = field(default_factory=dict)
     pagerank: dict[str, Any] = field(default_factory=dict)
     embeddings: dict[str, Any] = field(default_factory=dict)
-    skipped: list[SkippedPage] = field(default_factory=list)
+    cache: dict[str, Any] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    skipped: list[SkippedPage] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -643,8 +650,9 @@ class IndexReport:
             "hits": dict(self.hits),
             "pagerank": dict(self.pagerank),
             "embeddings": dict(self.embeddings),
-            "skipped": [page.to_dict() for page in self.skipped],
+            "cache": dict(self.cache),
             "warnings": list(self.warnings),
+            "skipped": [page.to_dict() for page in self.skipped],
         }
 
 

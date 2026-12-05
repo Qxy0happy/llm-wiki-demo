@@ -1,8 +1,4 @@
-"""Text normalization and ``charclass-v1`` token estimation primitives.
-
-``tokenize`` (``mix-v1``) belongs to the retrieval change and is intentionally
-not defined here.
-"""
+"""Text normalization, ``mix-v1`` tokenization, and ``charclass-v1`` estimation."""
 
 from __future__ import annotations
 
@@ -74,6 +70,40 @@ def estimate_tokens(text: str) -> int:
         else:
             other += 1
     return cjk + math.ceil(ascii_alnum / 4) + math.ceil(other / 2)
+
+
+def tokenize(text: str) -> list[str]:
+    """Tokenize with ``mix-v1``: ASCII alnum runs plus CJK unigrams/bigrams."""
+
+    normalized = unicodedata.normalize("NFKC", text).casefold()
+    tokens: list[str] = []
+    index = 0
+    length = len(normalized)
+    while index < length:
+        character = normalized[index]
+        if character.isascii() and character.isalnum():
+            end = index
+            while (
+                end < length and normalized[end].isascii() and normalized[end].isalnum()
+            ):
+                end += 1
+            tokens.append(normalized[index:end])
+            index = end
+        elif is_cjk(character):
+            end = index
+            while end < length and is_cjk(normalized[end]):
+                end += 1
+            run = normalized[index:end]
+            if len(run) == 1:
+                tokens.append(run)
+            else:
+                tokens.extend(
+                    run[offset : offset + 2] for offset in range(len(run) - 1)
+                )
+            index = end
+        else:
+            index += 1
+    return tokens
 
 
 def width(text: str) -> int:
