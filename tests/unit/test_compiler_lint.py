@@ -571,6 +571,25 @@ def test_lint_semantic_duplicate_skips_no_graph(
     assert report.graph["graph_available"] is False
 
 
+def test_lint_semantic_mock_duplicate_reports_no_graph(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "wiki").mkdir()
+    write_page(tmp_path, "a.md", page_id="dup", sources=[])
+    write_page(tmp_path, "b.md", page_id="dup", sources=[])
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("MODEL_NAME", raising=False)
+
+    report = run_lint(
+        workspace=tmp_path,
+        config=make_config(tmp_path, mock=True),
+        top_n=20,
+        semantic=True,
+    )
+    assert report.params["semantic"] == "skipped_no_graph"
+    assert report.graph["graph_available"] is False
+
+
 def test_lint_semantic_real_uses_injected_adapter(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

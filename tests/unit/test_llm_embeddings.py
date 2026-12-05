@@ -218,6 +218,50 @@ def test_real_index_and_query_use_injected_adapters(tmp_path: Path) -> None:
     assert chat.calls[0]["messages"][0]["role"] == "system"
     assert "## 1. L0 全局索引" in chat.calls[0]["messages"][0]["content"]
     assert chat.calls[0]["prefix_tokens_est"] > 0
+    # Real mode now reports the real gate and the retrieval that ran before
+    # the single chat; zero_hop is exactly (tool_calls.total == 0).
+    assert result.trace.zero_hop_gate is not None
+    assert result.trace.zero_hop_gate.eligible is False
+    assert result.trace.seed_recall is not None
+    assert result.trace.ppr_ranking is not None
+    assert result.trace.cards
+    assert result.trace.tool_calls["total"] == 0
+    assert result.trace.zero_hop is True and result.trace.hop == 0
+
+
+def test_real_query_gate_hit_answers_without_a_chat(tmp_path: Path) -> None:
+    wiki = tmp_path / "wiki"
+    wiki.mkdir()
+    for node in ("a", "b"):
+        (wiki / f"{node}.md").write_text(
+            f"---\nid: {node}\ntitle: T{node}\nsummary: S{node}\n---\n"
+            f"Body {node} [[{'b' if node == 'a' else 'a'}]]\n",
+            encoding="utf-8",
+        )
+    config = real_config(tmp_path)
+    report = run_index(workspace=tmp_path, config=config, top_n=10, adapter=FakeEmbedAdapter())
+    assert report.embeddings["mode"] == "openai"
+
+    chat = FakeChatAdapter()
+    result = run_query(
+        workspace=tmp_path,
+        config=config,
+        query="Ta Sa Body a",
+        top_n=10,
+        adapter=chat,
+    )
+
+    assert chat.calls == []
+    assert result.trace is not None
+    assert result.trace.zero_hop_gate is not None
+    assert result.trace.zero_hop_gate.eligible is True
+    assert result.trace.zero_hop_gate.page_id == "a"
+    assert result.trace.zero_hop is True and result.trace.hop == 0
+    assert result.trace.tool_calls["total"] == 0
+    assert result.trace.seed_recall is None
+    assert result.trace.ppr_ranking is None
+    assert result.trace.cards == []
+    assert "[[a]]" in result.answer
 
 
 def test_fresh_real_cache_never_constructs_a_client(tmp_path: Path) -> None:

@@ -6,6 +6,8 @@ in ``to_dict`` follow the authoritative field lists in the build specification.
 
 from __future__ import annotations
 
+import hashlib
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any, TypeAlias
 
@@ -429,6 +431,21 @@ class Page:
             "updated_at": self.updated_at,
             "generator": self.generator,
         }
+
+
+def compute_content_digest(pages: Sequence[Page]) -> str:
+    """``sha256`` over ``id, title, summary, body`` per page, id ascending.
+
+    This lives in the leaf ``models`` module so ``cache_manager`` can validate
+    metrics without importing ``graph_engine`` (SPEC section 11.1).
+    """
+
+    digest = hashlib.sha256()
+    for page in sorted(pages, key=lambda item: item.id):
+        digest.update(
+            f"{page.id}\t{page.title}\t{page.summary}\t{page.body}\n".encode("utf-8")
+        )
+    return digest.hexdigest()
 
 
 @dataclass(frozen=True)

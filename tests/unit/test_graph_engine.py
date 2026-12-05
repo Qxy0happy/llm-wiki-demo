@@ -8,26 +8,21 @@ import pytest
 from wikimem.config import load_config
 from wikimem.graph_engine import (
     build_graph,
-    compute_content_digest,
     compute_global_pagerank,
     compute_hits,
     node_roles,
     personalized_pagerank,
     scan_wiki,
 )
-from wikimem.models import ROLE_CORE, ROLE_MOC
+from wikimem.models import ROLE_CORE, ROLE_MOC, compute_content_digest
 
-V = ["S1", "S2", "H", "B", "A", "C"]
-E = [
-    ("S1", "H"),
-    ("S1", "B"),
-    ("S1", "A"),
-    ("S2", "H"),
-    ("S2", "B"),
-    ("S2", "C"),
-    ("A", "H"),
-    ("C", "H"),
-]
+GOLDENS = json.loads(
+    (Path(__file__).resolve().parent.parent / "fixtures" / "pure_goldens.json").read_text(
+        encoding="utf-8"
+    )
+)["graph_6"]
+V = GOLDENS["nodes"]
+E = [tuple(edge) for edge in GOLDENS["edges"]]
 
 
 def make_workspace(tmp_path: Path) -> Path:
@@ -187,72 +182,67 @@ def test_six_node_hits_matches_reference() -> None:
     graph = build_graph(V, E)
     hits = compute_hits(graph)
 
-    assert hits.iterations == 11
+    assert hits.iterations == GOLDENS["hits_iterations"]
     assert hits.converged is True
     assert hits.degenerate is False
-    expected_hub = {"S1": 2, "S2": 2, "H": 0, "B": 0, "A": 1, "C": 1}
-    expected_auth = {"S1": 0, "S2": 0, "H": 3, "B": 2, "A": 1, "C": 1}
     for node in V:
-        assert hits.hub[node] == pytest.approx(expected_hub[node] / 10**0.5, abs=1e-8)
-        assert hits.auth[node] == pytest.approx(
-            expected_auth[node] / 15**0.5, abs=1e-8
-        )
+        assert hits.hub[node] == pytest.approx(GOLDENS["hits_hub"][node], abs=1e-8)
+        assert hits.auth[node] == pytest.approx(GOLDENS["hits_auth"][node], abs=1e-8)
 
     roles = node_roles(hits, V)
-    assert {node for node in V if roles[node] == ROLE_MOC} == {"S1", "S2", "A", "C"}
-    assert {node for node in V if roles[node] == ROLE_CORE} == {"H", "B"}
+    expected = GOLDENS["roles"]
+    assert {node for node in V if roles[node] == ROLE_MOC} == {
+        node for node in V if expected[node] == ROLE_MOC
+    }
+    assert {node for node in V if roles[node] == ROLE_CORE} == {
+        node for node in V if expected[node] == ROLE_CORE
+    }
 
 
 def test_six_node_global_pagerank_matches_reference() -> None:
     graph = build_graph(V, E)
     pagerank, iterations, converged = compute_global_pagerank(graph)
 
-    assert iterations == 36
+    reference = GOLDENS["global_pagerank"]
+    assert iterations == reference["iterations"]
     assert converged is True
-    expected = {
-        "A": 0.12870727,
-        "B": 0.1304695,
-        "C": 0.12870727,
-        "H": 0.23987068,
-        "S1": 0.18612264,
-        "S2": 0.18612264,
-    }
-    for node, value in expected.items():
+    for node, value in reference["scores"].items():
         assert pagerank[node] == pytest.approx(value, abs=1e-8)
-    assert sorted(pagerank, key=lambda node: (-pagerank[node], node)) == [
-        "H",
-        "S1",
-        "S2",
-        "B",
-        "A",
-        "C",
-    ]
+    assert (
+        sorted(pagerank, key=lambda node: (-pagerank[node], node))
+        == reference["order"]
+    )
 
 
 def test_six_node_ppr_beta_one_and_zero_match_reference() -> None:
-    seeds = {"S1": 0.5, "S2": 0.5}
+    reference = GOLDENS["ppr"]
+    seeds = reference["seeds"]
 
     one = personalized_pagerank(V, E, seeds, beta=1.0)
-    assert one.iterations == 33
+    expected_one = reference["beta_1"]
+    assert one.iterations == expected_one["iterations"]
     assert one.converged is True
-    assert [entry.id for entry in one.ranking] == ["S1", "S2", "B", "A", "C", "H"]
-    assert one.scores["S1"] == pytest.approx(0.1363, abs=1e-4)
-    assert one.scores["H"] == pytest.approx(0.0762, abs=1e-4)
-    assert one.scores["B"] == pytest.approx(0.1068, abs=1e-4)
+    assert [entry.id for entry in one.ranking] == expected_one["order"]
+    for node, value in expected_one["scores"].items():
+        assert one.scores[node] == pytest.approx(value, abs=1e-4)
     assert one.scores["H"] < one.scores["B"]
     assert [entry.is_seed for entry in one.ranking] == [
-        True,
-        True,
-        False,
-        False,
-        False,
-        False,
+        node in seeds for node in expected_one["order"]
     ]
 
+    half = personalized_pagerank(V, E, seeds, beta=0.5)
+    expected_half = reference["beta_0_5"]
+    assert half.iterations == expected_half["iterations"]
+    assert [entry.id for entry in half.ranking] == expected_half["order"]
+    for node, value in expected_half["scores"].items():
+        assert half.scores[node] == pytest.approx(value, abs=1e-4)
+
     zero = personalized_pagerank(V, E, seeds, beta=0.0)
-    assert zero.iterations == 28
-    assert [entry.id for entry in zero.ranking] == ["S1", "S2", "H", "B", "A", "C"]
-    assert zero.scores["H"] == pytest.approx(0.2062, abs=1e-4)
+    expected_zero = reference["beta_0"]
+    assert zero.iterations == expected_zero["iterations"]
+    assert [entry.id for entry in zero.ranking] == expected_zero["order"]
+    for node, value in expected_zero["scores"].items():
+        assert zero.scores[node] == pytest.approx(value, abs=1e-4)
     assert zero.scores["H"] > zero.scores["B"]
 
 

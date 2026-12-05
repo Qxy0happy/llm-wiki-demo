@@ -7,7 +7,7 @@ import json
 import shutil
 from pathlib import Path
 
-import _support
+from support import cli as _support
 import pytest
 
 pytestmark = pytest.mark.acceptance

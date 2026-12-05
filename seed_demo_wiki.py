@@ -185,12 +185,14 @@ def body_text(page: dict[str, Any]) -> str:
     topology-only: they do not appear in ``pages[].body``.  They are appended
     as an HTML comment so the link scanner builds the full graph while the
     BM25 body preprocessing (which replaces HTML tags with spaces) still sees
-    exactly the calibrated prose.
+    exactly the calibrated prose.  See docs/adr/0001-demo-fixture-link-overlay.md
+    for the contradiction and its consequences (including the L1 token count).
     """
 
     body = str(page["body"])
     missing = [target for target in page["links"] if target not in page_links(body)]
     if missing:
+        # Link-overlay decision: docs/adr/0001-demo-fixture-link-overlay.md
         body = (
             f"{body}\n<!-- " + " ".join(f"[[{target}]]" for target in missing) + " -->"
         )

@@ -107,7 +107,7 @@ class UsageError(WikimemError):
     code = "invalid_option"
 
 
-class InputError(WikimemError):
+class InputError(UsageError):
     """Bad user input such as a missing workspace or raw file."""
 
     exit_code = ExitCode.USAGE
@@ -121,7 +121,7 @@ class ConfigError(WikimemError):
     code = "config_invalid"
 
 
-class MissingCredentialError(WikimemError):
+class MissingCredentialError(ConfigError):
     """A real-mode command needs an API key or model name."""
 
     exit_code = ExitCode.USAGE

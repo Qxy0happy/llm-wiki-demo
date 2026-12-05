@@ -1,8 +1,17 @@
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
 
-from wikimem.tokenizer import clip, estimate_tokens, is_cjk, norm, one_line
+from wikimem.tokenizer import clip, estimate_tokens, is_cjk, norm, one_line, tokenize
+
+GOLDENS = json.loads(
+    (Path(__file__).resolve().parent.parent / "fixtures" / "pure_goldens.json").read_text(
+        encoding="utf-8"
+    )
+)
 
 
 def test_norm_strips_leading_bom_and_normalizes_newlines() -> None:
@@ -55,17 +64,11 @@ def test_is_cjk_ranges() -> None:
 
 
 def test_tokenize_golden_examples() -> None:
-    from wikimem.tokenizer import tokenize
-
-    assert tokenize("BM25 检索") == ["bm25", "检索"]
-    assert tokenize("系统架构") == ["系统", "统架", "架构"]
-    assert tokenize("图") == ["图"]
-    assert tokenize("L0/L1，ＡＰＩ！") == ["l0", "l1", "api"]
-    assert tokenize("，。") == []
+    for case in GOLDENS["tokenizer"]:
+        assert tokenize(case["text"]) == case["tokens"], case["text"]
 
 
 def test_tokenize_keeps_repeats_and_skips_separators() -> None:
-    from wikimem.tokenizer import tokenize
 
     assert tokenize("a_b a-b") == ["a", "b", "a", "b"]
     assert tokenize("") == []
@@ -73,6 +76,5 @@ def test_tokenize_keeps_repeats_and_skips_separators() -> None:
 
 
 def test_tokenize_cjk_bigrams_do_not_cross_runs() -> None:
-    from wikimem.tokenizer import tokenize
 
     assert tokenize("图 系统") == ["图", "系统"]

@@ -13,8 +13,7 @@ from typing import Any
 
 from .config import ESTIMATOR_VERSION, ZERO_HOP_VERSION, CacheConfig
 from .errors import ConfigError, StaleMetricsError
-from .graph_engine import compute_content_digest
-from .models import Config, GraphMetrics, Page, StaticPrefix
+from .models import Config, GraphMetrics, Page, StaticPrefix, compute_content_digest
 from .tokenizer import clip, estimate_tokens, norm, one_line
 
 #: Exact first paragraph of the 0-hop protocol (spec section 5.6).
@@ -60,13 +59,16 @@ def _render_summary(page: Page, cache_config: CacheConfig) -> str:
 
 
 def _render_sources(page: Page) -> str:
-    """Render the source paths only.
+    """Render ``path[:lines]`` anchors (SPEC section 5.4).
 
-    ``lines`` and ``sha256`` stay out of the L1 text: the calibration constant
-    ``l1_tokens_est=737`` is defined over ``path``-only anchors.
+    ``sha256`` never enters the L1 text; ``lines`` is appended as
+    ``path:L5-L7`` when the source is a fragment.
     """
 
-    rendered = [source.path for source in page.sources]
+    rendered = [
+        f"{source.path}:{source.lines}" if source.lines else source.path
+        for source in page.sources
+    ]
     return ", ".join(rendered) if rendered else "-"
 
 

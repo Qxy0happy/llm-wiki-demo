@@ -1,7 +1,8 @@
-"""Query pipeline: cards, mock listwise, tools, answer, and trace.
+"""Query pipeline: zero-hop gate, cards, tools, answer, and trace.
 
-The mock path is deterministic and never constructs an OpenAI client.  The
-0-hop gate is owned by a later change; this module only supplies its trace seam.
+The mock path is deterministic and never constructs an OpenAI client.  Real
+mode computes the real gate and retrieval first, then either answers from the
+L1 template (gate hit) or makes one chat call over the static prefix.
 """
 
 from __future__ import annotations
@@ -27,13 +28,13 @@ from .errors import (
     ToolError,
 )
 from .graph_engine import (
-    compute_content_digest,
     personalized_pagerank,
     read_graph_metrics,
     scan_wiki,
 )
 from .models import (
     ROLE_CORE,
+    compute_content_digest,
     ROLE_MOC,
     CandidateCard,
     Config,
@@ -980,25 +981,70 @@ def run_query(
 
     if not config.mock:
         assert adapter is not None
-        answer_started = time.perf_counter()
-        chat = adapter.chat(
-            [
-                {"role": "system", "content": prefix.text},
-                {"role": "user", "content": query},
-            ],
-            prefix_tokens_est=prefix.protocol_tokens_est
-            + prefix.l0_tokens_est
-            + prefix.l1_tokens_est,
+        seed_started = time.perf_counter()
+        recall = build_seed_recall(pages, embeddings, query, config)
+        seed_ms = (time.perf_counter() - seed_started) * 1000.0
+
+        card_limit = min(config.retrieval.top_k_candidates, 15)
+        inner_timings: dict[str, float] = {}
+        prefetch_started = time.perf_counter()
+        prefetch_result = prefetch_candidates(
+            pages=pages,
+            metrics=metrics,
+            edges=scan.edges,
+            embeddings=embeddings,
+            query=query,
+            config=config,
+            top_k=card_limit,
+            recall=recall,
+            timings=inner_timings,
         )
-        answer = chat.text
-        answer_ms = (time.perf_counter() - answer_started) * 1000.0
-        citation = check_citations(
-            answer, list(prefix.l1_ids), [page.id for page in pages]
-        )
+        prefetch_ms = (time.perf_counter() - prefetch_started) * 1000.0
+        ppr_ms = inner_timings.get("ppr", 0.0)
+        cards = prefetch_result.cards
+        ids = [page.id for page in pages]
+        prompt_cache = {
+            "mode": config.llm.prompt_cache,
+            "explicit": False,
+            "degraded": False,
+            "hit": None,
+            "skipped": None,
+        }
+
+        if gate.eligible and gate.page_id is not None:
+            page_by_id = {page.id: page for page in pages}
+            page = page_by_id[gate.page_id]
+            answer_started = time.perf_counter()
+            answer = render_zero_hop_answer(page, query)
+            citation = check_citations(answer, list(prefix.l1_ids), ids)
+            answer_ms = (time.perf_counter() - answer_started) * 1000.0
+        else:
+            answer_started = time.perf_counter()
+            chat = adapter.chat(
+                [
+                    {"role": "system", "content": prefix.text},
+                    {"role": "user", "content": query},
+                ],
+                prefix_tokens_est=prefix.protocol_tokens_est
+                + prefix.l0_tokens_est
+                + prefix.l1_tokens_est,
+            )
+            answer = chat.text
+            prompt_cache = chat.prompt_cache.to_dict()
+            answer_ms = (time.perf_counter() - answer_started) * 1000.0
+            citation = check_citations(answer, list(prefix.l1_ids), ids)
+
+        tool_calls = {
+            "total": 0,
+            "prefetch_candidates": 0,
+            "read_wiki_pages": 0,
+            "read_raw_source": 0,
+        }
+        zero_hop = tool_calls["total"] == 0
         timings = {
-            "prefetch": 0.0,
-            "seed_recall": 0.0,
-            "ppr": 0.0,
+            "prefetch": prefetch_ms,
+            "seed_recall": seed_ms,
+            "ppr": ppr_ms,
             "listwise": 0.0,
             "reads": 0.0,
             "answer": answer_ms,
@@ -1012,23 +1058,18 @@ def run_query(
             query_sha256=_sha256_text(query),
             tokens=tokens,
             n_tokens=len(tokens),
-            zero_hop=True,
-            hop=0,
-            zero_hop_gate=None,
-            seed_recall=None,
-            ppr_ranking=None,
-            cards=[],
-            cache=_trace_cache(prefix, chat.prompt_cache.to_dict()),
-            card_total=0,
-            card_truncated=False,
+            zero_hop=zero_hop,
+            hop=0 if zero_hop else 1,
+            zero_hop_gate=gate,
+            seed_recall=None if gate.eligible else recall,
+            ppr_ranking=None if gate.eligible else prefetch_result.ppr_ranking,
+            cards=[] if gate.eligible else cards,
+            cache=_trace_cache(prefix, prompt_cache),
+            card_total=0 if gate.eligible else len(pages),
+            card_truncated=False if gate.eligible else len(pages) > card_limit,
             listwise=None,
             reads=[],
-            tool_calls={
-                "total": 0,
-                "prefetch_candidates": 0,
-                "read_wiki_pages": 0,
-                "read_raw_source": 0,
-            },
+            tool_calls=tool_calls,
             tool_rounds=0,
             read_rounds=0,
             citation=citation,
@@ -1041,7 +1082,7 @@ def run_query(
             decision_sha256="",
         )
         trace = replace(trace, decision_sha256=decision_hash(trace))
-        if not no_trace:
+        if not no_trace and config.trace.enabled:
             write_trace(workspace, config, trace)
         return QueryResult(answer=answer, trace=trace, status=trace.status)
 
@@ -1098,7 +1139,7 @@ def run_query(
             decision_sha256="",
         )
         trace = replace(trace, decision_sha256=decision_hash(trace))
-        if not no_trace:
+        if not no_trace and config.trace.enabled:
             write_trace(workspace, config, trace)
         return QueryResult(answer=answer, trace=trace, status=trace.status)
 
@@ -1210,6 +1251,6 @@ def run_query(
         decision_sha256="",
     )
     trace = replace(trace, decision_sha256=decision_hash(trace))
-    if not no_trace:
+    if not no_trace and config.trace.enabled:
         write_trace(workspace, config, trace)
     return QueryResult(answer=answer, trace=trace, status=trace.status)

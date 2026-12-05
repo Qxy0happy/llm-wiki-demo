@@ -76,11 +76,13 @@ def workspace(tmp_path: Path, pages: dict[str, str]) -> Path:
 def demo_workspace(tmp_path: Path) -> Path:
     """A calibration fixture: page bodies from the JSON, metrics from its table.
 
-    The demo constants (L0 556, L1 737, ``cache`` at index 1) are properties of
-    the calibration's PageRank table, which is authoritative for this ticket.
+    The demo constants (L0 556, ``cache`` at index 1) are properties of the
+    calibration's PageRank table, which is authoritative for this ticket.  L1
+    renders ``path[:lines]``, so this calibration-body fixture yields 749
+    estimated tokens; the generated artifact with the link overlay yields 793.
     """
 
-    raw = json.loads((FIXTURES / "demo_calibration.json").read_text("utf-8"))
+    raw = json.loads((FIXTURES / "demo" / "demo-calibration.json").read_text("utf-8"))
     wiki = tmp_path / "wiki"
     wiki.mkdir(parents=True)
     for entry in raw["pages"]:
@@ -204,7 +206,9 @@ def test_status_demo_calibration_is_byte_stable(tmp_path: Path) -> None:
     payload = json.loads(first.stdout)
     cache = payload["cache"]
     assert cache["l0"]["tokens_est"] == 556
-    assert cache["l1"]["tokens_est"] == 737
+    # Calibration bodies without the generator's HTML comment overlay; the
+    # real generated artifact is 793 (tests/unit/test_cache_prefix.py).
+    assert cache["l1"]["tokens_est"] == 749
     assert cache["l0"]["entries"] == 20
     assert cache["l1"]["pages"] == [
         "arch",
@@ -218,9 +222,9 @@ def test_status_demo_calibration_is_byte_stable(tmp_path: Path) -> None:
     ]
     assert cache["l1"]["pages"].index("cache") == 1
     assert cache["prefix"]["sha256"] == (
-        "4009b6124b5e83b90728ebbd87306b6ed6f7bd56487db0aacf3f05bd090f6ad8"
+        "15202d59cbd15b30bcdca78583ed2c0101a3d3ddface63294154bd509c512798"
     )
-    assert cache["prefix"]["bytes"] == 4519
+    assert cache["prefix"]["bytes"] == 4555
     assert cache["stale"] is False
     assert snapshot(root) == before
 

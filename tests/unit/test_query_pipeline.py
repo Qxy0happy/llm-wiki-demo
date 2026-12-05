@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -158,3 +159,22 @@ def test_query_rejects_missing_embeddings(tmp_path: Path) -> None:
 
     with pytest.raises(StaleMetricsError):
         run_query(workspace=workspace, config=config, query="缓存", top_n=15)
+
+
+def test_trace_enabled_false_skips_the_jsonl(tmp_path: Path) -> None:
+    workspace, config = build_workspace(tmp_path)
+    disabled = replace(config, trace=replace(config.trace, enabled=False))
+
+    result = run_query(workspace=workspace, config=disabled, query="缓存", top_n=15)
+
+    assert result.trace is not None
+    assert result.trace.decision_sha256
+    assert not (workspace / TRACE_FILE).exists()
+
+
+def test_trace_enabled_default_still_writes(tmp_path: Path) -> None:
+    workspace, config = build_workspace(tmp_path)
+
+    run_query(workspace=workspace, config=config, query="缓存", top_n=15)
+
+    assert (workspace / TRACE_FILE).is_file()

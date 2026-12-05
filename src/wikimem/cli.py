@@ -481,6 +481,10 @@ def _format_query_human(payload: dict[str, Any]) -> str:
     trace = payload["trace"]
     seed_recall = trace.get("seed_recall") or {}
     cards = trace.get("cards") or []
+    # Only the short-circuit path has no retrieval payload; real mode can
+    # report zero_hop=true (tool_calls.total==0) while still retaining the
+    # seed/card data computed before its single chat call.
+    zero_hop = bool(trace.get("zero_hop")) and not seed_recall and not cards
 
     def route_line(label: str, hits: list[dict[str, Any]], key: str) -> str:
         rendered = ", ".join(f"{hit['id']}={hit[key]:.4f}" for hit in hits) or "(none)"
@@ -491,37 +495,53 @@ def _format_query_human(payload: dict[str, Any]) -> str:
         f"status={trace['status']}",
         f"query: {trace['query']}",
         f"tokens: {trace['n_tokens']} [{' '.join(trace['tokens'])}]",
-        route_line("bm25", seed_recall.get("bm25_ranking") or [], "score"),
-        route_line("vector", seed_recall.get("vector_ranking") or [], "score"),
-        route_line("rrf", seed_recall.get("rrf") or [], "rrf_score"),
-        (
-            f"cards: {len(cards)}/{trace.get('card_total', 0)} "
-            f"truncated={'true' if trace.get('card_truncated') else 'false'}"
-        ),
     ]
-    rendered = render_cards([_card_from_dict(card) for card in cards])
-    if rendered:
-        lines.extend(rendered.split("\n\n"))
-    listwise = trace.get("listwise") or {}
-    lines.append(
-        "listwise: selected="
-        + (", ".join(listwise.get("selected") or []) or "(none)")
-        + f" source={listwise.get('source', '-')} "
-        + f"forced={'true' if listwise.get('forced') else 'false'}"
-    )
-    reads = trace.get("reads") or []
-    pages_read = sorted(
-        {
-            doc_id
-            for entry in reads
-            if entry.get("tool") == "read_wiki_pages"
-            for doc_id in (entry.get("returned") or [])
-        }
-    )
-    lines.append(
-        f"reads: rounds={trace.get('read_rounds', 0)} "
-        f"pages={len(pages_read)} calls={trace.get('tool_calls', {}).get('total', 0)}"
-    )
+    if zero_hop:
+        lines.extend(
+            [
+                "seeds bm25: skipped (0-hop)",
+                "seeds vector: skipped (0-hop)",
+                "seeds rrf: skipped (0-hop)",
+                "cards: skipped (0-hop)",
+                "listwise: skipped (0-hop)",
+                "reads: skipped (0-hop)",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                route_line("bm25", seed_recall.get("bm25_ranking") or [], "score"),
+                route_line("vector", seed_recall.get("vector_ranking") or [], "score"),
+                route_line("rrf", seed_recall.get("rrf") or [], "rrf_score"),
+                (
+                    f"cards: {len(cards)}/{trace.get('card_total', 0)} "
+                    f"truncated={'true' if trace.get('card_truncated') else 'false'}"
+                ),
+            ]
+        )
+        rendered = render_cards([_card_from_dict(card) for card in cards])
+        if rendered:
+            lines.extend(rendered.split("\n\n"))
+        listwise = trace.get("listwise") or {}
+        lines.append(
+            "listwise: selected="
+            + (", ".join(listwise.get("selected") or []) or "(none)")
+            + f" source={listwise.get('source', '-')} "
+            + f"forced={'true' if listwise.get('forced') else 'false'}"
+        )
+        reads = trace.get("reads") or []
+        pages_read = sorted(
+            {
+                doc_id
+                for entry in reads
+                if entry.get("tool") == "read_wiki_pages"
+                for doc_id in (entry.get("returned") or [])
+            }
+        )
+        lines.append(
+            f"reads: rounds={trace.get('read_rounds', 0)} "
+            f"pages={len(pages_read)} calls={trace.get('tool_calls', {}).get('total', 0)}"
+        )
     citation = trace.get("citation") or {}
     lines.append(
         "citation: cited="

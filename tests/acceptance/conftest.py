@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import _support
+from support import cli as _support
 import pytest
 
 

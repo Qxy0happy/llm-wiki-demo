@@ -5,6 +5,7 @@ from wikimem.errors import (
     DataError,
     DuplicateIdError,
     ExitCode,
+    InputError,
     InternalError,
     LLMAuthError,
     LLMError,
@@ -22,7 +23,10 @@ from wikimem.errors import (
 def test_exit_codes_and_retryability() -> None:
     assert UsageError.exit_code == ExitCode.USAGE
     assert ConfigError.exit_code == ExitCode.USAGE
+    assert InputError.exit_code == ExitCode.USAGE
     assert MissingCredentialError.code == "missing_api_key"
+    assert issubclass(InputError, UsageError)
+    assert issubclass(MissingCredentialError, ConfigError)
     assert DataError.exit_code == ExitCode.DATA
     assert DuplicateIdError.code == "duplicate_id"
     assert StaleMetricsError.code == "stale_index"

@@ -19,11 +19,13 @@ from typing import Any
 
 import numpy as np
 import yaml
+from scipy.sparse import csr_matrix
 
 from .config import METRICS_FILE, SCHEMA_VERSION, WIKI_DIR
 from .errors import InputError, InternalError
 from .models import (
     DeadLink,
+    compute_content_digest,
     GraphMetrics,
     Page,
     PPRRankingEntry,
@@ -215,17 +217,6 @@ def _build_alias_table(
 
 def _hash_bytes(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
-
-
-def compute_content_digest(pages: Sequence[Page]) -> str:
-    """``sha256`` over ``id, title, summary, body`` per page, id ascending."""
-
-    digest = hashlib.sha256()
-    for page in sorted(pages, key=lambda item: item.id):
-        digest.update(
-            f"{page.id}\t{page.title}\t{page.summary}\t{page.body}\n".encode("utf-8")
-        )
-    return digest.hexdigest()
 
 
 def compute_wiki_state_hash(raw_hashes: Mapping[str, str]) -> str:
@@ -521,27 +512,43 @@ def node_roles(hits: HitsResult, ids: Iterable[str]) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 
 
-def _transition_matrix(graph: Graph, beta: float) -> np.ndarray:
+def _transition_matrix(graph: Graph, beta: float) -> csr_matrix:
+    """Row-normalized transition matrix as sorted CSR (float64).
+
+    Only the edges are stored, so PPR/global PageRank stay sparse; neighbour
+    order is the deterministic sorted order from :func:`build_graph`.
+    """
+
     n = len(graph.ids)
-    matrix = np.zeros((n, n), dtype=np.float64)
+    data: list[float] = []
+    indices: list[int] = []
+    indptr: list[int] = [0]
     if beta == 0.0:
         for node in range(n):
             neighbors = graph.bidir_neighbors[node]
-            if not neighbors:
-                continue
-            weight = 1.0 / len(neighbors)
-            for neighbor in neighbors:
-                matrix[node, neighbor] = weight
-        return matrix
-    inverse = np.maximum(np.asarray(graph.degrees, dtype=np.float64), 1.0) ** (-beta)
-    for node in range(n):
-        neighbors = graph.bidir_neighbors[node]
-        if not neighbors:
-            continue
-        weights = [float(inverse[neighbor]) for neighbor in neighbors]
-        total = sum(weights)
-        for neighbor, weight in zip(neighbors, weights):
-            matrix[node, neighbor] = weight / total
+            if neighbors:
+                weight = 1.0 / len(neighbors)
+                data.extend(weight for _ in neighbors)
+                indices.extend(neighbors)
+            indptr.append(len(data))
+    else:
+        inverse = np.maximum(np.asarray(graph.degrees, dtype=np.float64), 1.0) ** (
+            -beta
+        )
+        for node in range(n):
+            neighbors = graph.bidir_neighbors[node]
+            if neighbors:
+                weights = [float(inverse[neighbor]) for neighbor in neighbors]
+                total = sum(weights)
+                data.extend(weight / total for weight in weights)
+                indices.extend(neighbors)
+            indptr.append(len(data))
+    matrix = csr_matrix(
+        (np.asarray(data, dtype=np.float64), np.asarray(indices, dtype=np.int32),
+         np.asarray(indptr, dtype=np.int32)),
+        shape=(n, n),
+    )
+    matrix.sort_indices()
     return matrix
 
 
@@ -564,7 +571,7 @@ def compute_global_pagerank(
     n = len(graph.ids)
     if n == 0:
         return {}, 0, True
-    matrix = _transition_matrix(graph, 0.0)
+    transpose = _transition_matrix(graph, 0.0).T
     dangling = _dangling_indices(graph)
     p = np.full(n, 1.0 / n, dtype=np.float64)
     r = p.copy()
@@ -572,7 +579,7 @@ def compute_global_pagerank(
     converged = False
     for iterations in range(1, max_iterations + 1):
         dangling_mass = float(r[dangling].sum()) if dangling.size else 0.0
-        r_next = alpha * p + (1.0 - alpha) * (matrix.T @ r + dangling_mass * p)
+        r_next = alpha * p + (1.0 - alpha) * (transpose @ r + dangling_mass * p)
         done = float(np.abs(r_next - r).sum()) < tol
         r = r_next
         if done:
@@ -620,14 +627,14 @@ def personalized_pagerank(
     else:
         p = p / total
 
-    matrix = _transition_matrix(graph, beta)
+    transpose = _transition_matrix(graph, beta).T
     dangling = _dangling_indices(graph)
     r = p.copy()
     iterations = 0
     converged = False
     for iterations in range(1, max_iterations + 1):
         dangling_mass = float(r[dangling].sum()) if dangling.size else 0.0
-        r_next = alpha * p + (1.0 - alpha) * (matrix.T @ r + dangling_mass * p)
+        r_next = alpha * p + (1.0 - alpha) * (transpose @ r + dangling_mass * p)
         done = float(np.abs(r_next - r).sum()) < tol
         r = r_next
         if done:

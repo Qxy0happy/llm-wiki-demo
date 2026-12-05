@@ -38,6 +38,7 @@ from .errors import (
     register_secret,
 )
 from .models import Config
+from .tokenizer import one_line
 
 _LOGGER = logging.getLogger("wikimem.llm")
 
@@ -556,6 +557,83 @@ def _extract_json_findings(text: str) -> list[Any]:
     raise ValueError("semantic auditor returned a non-list payload")
 
 
+_INGEST_SYSTEM_PROMPT = (
+    "你是 WikiMem 的离线编译器。仅根据用户提供的 raw 文本抽取一个 wiki 页面。"
+    '严格输出 JSON 对象 {"title": str, "summary": str, "points": [str, ...]}：'
+    "title 不超过 80 字符；summary 单行、不超过 120 字符；points 0 至 3 条，"
+    "每条不超过 80 字符。不得输出 Markdown 代码围栏、解释或额外键。"
+)
+
+
+def _extract_json_object(text: str) -> dict[str, Any]:
+    stripped = text.strip()
+    if stripped.startswith("```"):
+        stripped = _CODE_FENCE_RE.sub("", stripped).strip()
+    try:
+        payload: Any = json.loads(stripped)
+    except json.JSONDecodeError:
+        start = stripped.find("{")
+        end = stripped.rfind("}")
+        if start < 0 or end <= start:
+            raise ValueError("ingest extractor returned invalid JSON") from None
+        try:
+            payload = json.loads(stripped[start : end + 1])
+        except json.JSONDecodeError:
+            raise ValueError("ingest extractor returned invalid JSON") from None
+    if not isinstance(payload, Mapping):
+        raise ValueError("ingest extractor returned a non-object payload")
+    return dict(payload)
+
+
+def build_ingest_extractor(adapter: OpenAIAdapter):
+    """Return ``(text, stem) -> (title, summary, points)`` for real ingest.
+
+    The adapter response is validated here; any malformed or failed extraction
+    becomes an :class:`LLMError` (exit 4), never a partially written page.
+    """
+
+    def extractor(text: str, stem: str) -> tuple[str, str, list[str]]:
+        request = json.dumps(
+            {"filename": stem, "text": text},
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        result = adapter.chat(
+            [
+                {"role": "system", "content": _INGEST_SYSTEM_PROMPT},
+                {"role": "user", "content": request},
+            ],
+            prefix_tokens_est=0,
+        )
+        try:
+            payload = _extract_json_object(result.text)
+        except ValueError:
+            raise LLMError(
+                "ingest extraction returned invalid JSON", retryable=False
+            ) from None
+        title = payload.get("title")
+        summary = payload.get("summary")
+        points = payload.get("points")
+        if not isinstance(title, str) or not one_line(title):
+            raise LLMError("ingest extraction has no usable title", retryable=False)
+        if not isinstance(summary, str) or not one_line(summary):
+            raise LLMError("ingest extraction has no usable summary", retryable=False)
+        if not isinstance(points, list) or any(
+            not isinstance(point, str) for point in points
+        ):
+            raise LLMError(
+                "ingest extraction points must be a list of strings",
+                retryable=False,
+            )
+        normalized = [one_line(point) for point in points]
+        return one_line(title), one_line(summary), [
+            point for point in normalized if point
+        ]
+
+    return extractor
+
+
 def build_semantic_auditor(adapter: OpenAIAdapter):
     """Return ``(page, contexts) -> raw findings`` for ``lint --semantic``."""
 
@@ -595,6 +673,7 @@ __all__ = [
     "OpenAIAdapter",
     "PROMPT_CACHE_MARKER_KEY",
     "PromptCacheMetadata",
+    "build_ingest_extractor",
     "build_semantic_auditor",
     "create_adapter",
 ]

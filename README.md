@@ -4,9 +4,8 @@ WikiMem compiles a local `wiki/*.md` knowledge base, builds a link graph with
 personalized PageRank retrieval, and answers queries with a static L0/L1 prompt
 prefix and a 0-hop shortcut.
 
-This repository currently contains the installable `wikimem` package skeleton,
-configuration model, and CLI contract; retrieval, indexing, ingest, and lint
-algorithms are delivered by later changes.
+The five commands (`index`, `status`, `query`, `ingest`, `lint`) are wired end
+to end; mock mode is deterministic and fully offline.
 
 ```bash
 uv sync
@@ -31,7 +30,8 @@ Then, in a workspace with `wiki/*.md`:
 
 ```bash
 uv run wikimem index --json              # real embeddings (text-embedding-3-small, 1536 dims)
-uv run wikimem query "缓存分层如何工作"   # one chat call over the static L0/L1 prefix
+uv run wikimem query "缓存分层如何工作"   # gate + retrieval first, then one chat over the static L0/L1 prefix
+uv run wikimem ingest raw/note.md --json  # adapter-backed extraction, then the normal page/MOC/cache pipeline
 uv run wikimem lint --semantic --json    # adapter-backed semantic audit, then local validation
 ```
 
@@ -41,16 +41,23 @@ Status of each real command:
   are reused by `sha256(title + "\n" + summary)`; changing the embedding model
   or dimension rebuilds the whole table. Real embeddings and mock embeddings
   are not interchangeable, so re-run `index` after switching modes.
-- `query`: loads the real embedding table and makes exactly one non-streaming
-  chat call with the static prefix as the system message. It does **not** run
-  the mock tool loop; `--strict` still checks citations against the L1 set.
+- `query`: loads the real embedding table, computes the real 0-hop gate and
+  the retrieval pipeline (seed recall, PPR, cards), then either answers from
+  the L1 0-hop template (gate eligible, no chat) or makes exactly one
+  non-streaming chat call with the static prefix as the system message. The
+  trace reports the real gate; `zero_hop` is `tool_calls.total==0`. It does
+  **not** run the mock tool loop; `--strict` still checks citations against
+  the L1 set.
 - `lint --semantic`: sends each in-scope page and its source text to the model,
   then validates every returned finding locally (claim must appear in the page
   body, quote in the source; otherwise it is dropped). A per-page API failure
   becomes a `semantic_audit_failed` warning.
-- `ingest`: real-mode extraction is not wired in this build. With credentials
-  present it exits 4 (`internal`); use `--mock` for ingest.
-- `status`: always local.
+- `ingest`: real mode asks the adapter for a validated
+  `{title, summary, points[]}` JSON object, then reuses the same template,
+  frontmatter, source, MOC, and cache pipeline as mock mode with
+  `generator="llm-v1"`. A failed or malformed extraction exits 4
+  (`llm_unavailable`); missing credentials exit 2.
+- `status`: always local (no adapter, no network).
 
 Prompt cache: `llm.prompt_cache` accepts `auto`, `explicit`, or `off`.
 `explicit` passes a vendor marker through request metadata (never through
