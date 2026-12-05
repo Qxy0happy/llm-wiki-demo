@@ -1,0 +1,17 @@
+{
+  "scenario1": {
+    "query": "全局排名与角色如何计算",
+    "hub": "arch",
+    "bridge": "bridge"
+  },
+  "scenario2": {
+    "query": "精确符号与图扩散怎样互补",
+    "seed_a": "bm25",
+    "seed_b": "ppr",
+    "bridge": "bridge"
+  },
+  "scenario3": {
+    "query": "分层缓存如何配合 PPR 预取",
+    "page": "cache"
+  }
+}

@@ -1,7 +1,8 @@
 """Command orchestration for ``index``, ``ingest``, ``lint``, and ``status``.
 
-``index``, ``lint``, and ``status`` are implemented here; ``ingest`` still
-raises an internal error until its owning change lands.
+Every command has a deterministic mock path.  Real-mode ingest reuses the same
+template/frontmatter/source/MOC/cache pipeline after an adapter-backed
+extraction, with ``generator="llm-v1"``.
 """
 
 from __future__ import annotations
@@ -68,6 +69,7 @@ from .retrieval import (
     ensure_mock_embeddings,
     ensure_real_embeddings,
     load_mock_embeddings,
+    load_real_embeddings,
 )
 from .tokenizer import clip, one_line
 
@@ -347,6 +349,7 @@ _RAW_MAX_FILE_BYTES = 1024 * 1024
 _RAW_MAX_N1_BYTES = 32768
 _RAW_SUFFIXES = (".md", ".txt")
 _MOCK_GENERATOR = "mock-v1"
+_LLM_GENERATOR = "llm-v1"
 _FRONTMATTER_ORDER = (
     "id",
     "title",
@@ -455,7 +458,6 @@ def _require_real_ingest_credentials() -> None:
             code="missing_model",
             hint="set MODEL_NAME or pass --mock",
         )
-    raise InternalError("real-mode ingest is not available in this build")
 
 
 def _compile_date() -> str:
@@ -943,20 +945,23 @@ def _render_content_update(
     return _render_page_text(merged, body)
 
 
-def _mock_update_eligible(page: Page, raw_path: str) -> bool:
+def _content_update_eligible(page: Page, raw_path: str, generator: str) -> bool:
     return (
-        page.generator == _MOCK_GENERATOR
+        page.generator == generator
         and len(page.sources) == 1
         and page.sources[0].path == raw_path
     )
 
 
-def _cache_is_fresh(workspace: Path, scan: ScanResult) -> bool:
+def _cache_is_fresh(workspace: Path, scan: ScanResult, config: Config) -> bool:
     metrics = read_graph_metrics(workspace)
     if not _metrics_match(metrics, scan):
         return False
     try:
-        load_mock_embeddings(workspace, scan.pages)
+        if config.mock:
+            load_mock_embeddings(workspace, scan.pages)
+        else:
+            load_real_embeddings(workspace, scan.pages, config)
     except DataError:
         return False
     return True
@@ -1005,7 +1010,13 @@ def _select_mocs(
     return candidates[:_MOC_MAX_LINKS]
 
 
-def run_ingest(*, workspace: Path, config: Config, raw_file: str) -> IngestReport:
+def run_ingest(
+    *,
+    workspace: Path,
+    config: Config,
+    raw_file: str,
+    adapter: Any | None = None,
+) -> IngestReport:
     """Compile one raw document into the wiki (section 7).
 
     Owner pages whose stored source hash differs from the current raw are
@@ -1019,8 +1030,26 @@ def run_ingest(*, workspace: Path, config: Config, raw_file: str) -> IngestRepor
 
     workspace = Path(workspace)
     raw_path, text, raw_sha256 = _load_ingest_raw(workspace, raw_file)
+    generator = _MOCK_GENERATOR
+    real_adapter: Any | None = None
+    ingest_extractor: Callable[[str, str], tuple[str, str, list[str]]] | None = None
     if not config.mock:
         _require_real_ingest_credentials()
+        from .llm import build_ingest_extractor, create_adapter
+
+        real_adapter = adapter if adapter is not None else create_adapter(config)
+        ingest_extractor = build_ingest_extractor(real_adapter)
+        generator = _LLM_GENERATOR
+    llm_calls = 0
+
+    def extract(document: str, document_stem: str) -> tuple[str, str, list[str]]:
+        nonlocal llm_calls
+        if ingest_extractor is None:
+            return _mock_extract(document, document_stem)
+        llm_calls += 1
+        title, summary, points = ingest_extractor(document, document_stem)
+        return title, summary, [clip(point, 80) for point in points]
+
     compile_date = _compile_date()
     stem = PurePosixPath(raw_path).stem
     title_candidate = _mock_title(text, stem)
@@ -1045,7 +1074,7 @@ def run_ingest(*, workspace: Path, config: Config, raw_file: str) -> IngestRepor
     ]
     stale = [page for page in owners if page.id not in {p.id for p in matching}]
     if owners and not stale:
-        cache_status = "fresh" if _cache_is_fresh(workspace, scan) else "stale"
+        cache_status = "fresh" if _cache_is_fresh(workspace, scan, config) else "stale"
         return IngestReport(
             status="unchanged",
             raw_path=raw_path,
@@ -1066,7 +1095,13 @@ def run_ingest(*, workspace: Path, config: Config, raw_file: str) -> IngestRepor
                 wiki_state_hash=scan.wiki_state_hash,
                 content_digest=scan.content_digest,
             )
-        embeddings = build_mock_embeddings(scan.pages)
+        if config.mock:
+            embeddings = build_mock_embeddings(scan.pages)
+        else:
+            assert real_adapter is not None
+            embeddings = ensure_real_embeddings(
+                workspace, scan.pages, real_adapter, config
+            )
         query = title_candidate + "\n" + _prose_head(text)
         prefetch = prefetch_candidates(
             query,
@@ -1128,10 +1163,10 @@ def run_ingest(*, workspace: Path, config: Config, raw_file: str) -> IngestRepor
         if content_writes >= max_content or total_writes >= max_files:
             pending.append(page.id)
             return False
-        if not _mock_update_eligible(page, raw_path):
+        if not _content_update_eligible(page, raw_path, generator):
             pending.append(page.id)
             return False
-        extracted_title, extracted_summary, points = _mock_extract(text, stem)
+        extracted_title, extracted_summary, points = extract(text, stem)
         display_summary = _display_summary(extracted_summary, extracted_title)
         body, removed, repaired = _mock_body(
             title=page.title,
@@ -1196,7 +1231,7 @@ def run_ingest(*, workspace: Path, config: Config, raw_file: str) -> IngestRepor
             page_id = _resolve_slug(
                 workspace, title_candidate, raw_sha256, set(pages_by_id)
             )
-            extracted_title, extracted_summary, points = _mock_extract(text, stem)
+            extracted_title, extracted_summary, points = extract(text, stem)
             display_title = _display_title(extracted_title)
             display_summary = _display_summary(extracted_summary, extracted_title)
             body, removed, repaired = _mock_body(
@@ -1215,7 +1250,7 @@ def run_ingest(*, workspace: Path, config: Config, raw_file: str) -> IngestRepor
                 "summary": display_summary,
                 "sources": [_source_dict(SourceRef(raw_path, raw_sha256))],
                 "updated_at": compile_date,
-                "generator": _MOCK_GENERATOR,
+                "generator": generator,
             }
             _atomic_write(wiki / f"{page_id}.md", _render_page_text(mapping, body))
             created.append(page_id)
@@ -1268,13 +1303,19 @@ def run_ingest(*, workspace: Path, config: Config, raw_file: str) -> IngestRepor
                 content_digest=refreshed.content_digest,
             )
             write_graph_metrics(workspace, metrics_after)
-            ensure_mock_embeddings(workspace, refreshed.pages)
+            if config.mock:
+                ensure_mock_embeddings(workspace, refreshed.pages)
+            else:
+                assert real_adapter is not None
+                ensure_real_embeddings(
+                    workspace, refreshed.pages, real_adapter, config
+                )
             cache_status = "fresh"
         except (OSError, InternalError):
             cache_status = "stale"
     else:
         wiki_state_after = wiki_state_before
-        cache_status = "fresh" if _cache_is_fresh(workspace, scan) else "stale"
+        cache_status = "fresh" if _cache_is_fresh(workspace, scan, config) else "stale"
 
     if pending:
         status = "partial"
@@ -1298,7 +1339,7 @@ def run_ingest(*, workspace: Path, config: Config, raw_file: str) -> IngestRepor
         repaired_anchors=repaired_anchors,
         warnings=[],
         cache_status=cache_status,
-        llm_calls=0,
+        llm_calls=llm_calls,
     )
 
 
@@ -1875,11 +1916,10 @@ def run_lint(
             "pagerank_converged": False,
             "pagerank_iterations": 0,
         }
-        if semantic and not config.mock:
-            _require_semantic_credentials()
+        if semantic:
+            # A duplicate id means no graph and no ranking, so the semantic
+            # scope cannot be ordered; report the real reason even in mock.
             semantic_status = "skipped_no_graph"
-        elif semantic:
-            semantic_status = "skipped_mock"
     else:
         graph = build_graph([page.id for page in scan.pages], scan.edges)
         pagerank, iterations, converged = _pagerank_for(

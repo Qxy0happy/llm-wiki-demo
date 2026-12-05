@@ -5,9 +5,11 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 
 from wikimem import compiler
@@ -24,7 +26,15 @@ from wikimem.compiler import (
     _split_page_text,
     run_ingest,
 )
-from wikimem.errors import DataError, InputError, InternalError
+from wikimem.config import load_config
+from wikimem.errors import (
+    DataError,
+    InputError,
+    InternalError,
+    LLMError,
+    MissingCredentialError,
+)
+from wikimem.llm import ChatResult, PromptCacheMetadata
 from wikimem.models import Config
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -708,3 +718,120 @@ def test_demo_eighth_raw_ingest_end_to_end(tmp_path: Path) -> None:
     assert repeat["cache_status"] == "fresh"
     assert repeat["wiki_state_after"] == payload["wiki_state_after"]
     assert snapshot(tmp_path) == before_second
+
+
+# ---------------------------------------------------------------------------
+# real-mode extraction (section 7.4, LLM adapter)
+# ---------------------------------------------------------------------------
+
+
+class FakeIngestAdapter:
+    def __init__(self, response: str, dim: int = 4) -> None:
+        self.response = response
+        self.dim = dim
+        self.chat_calls: list[list[dict[str, str]]] = []
+        self.embed_calls: list[list[str]] = []
+
+    def chat(self, messages, *, prefix_tokens_est=None) -> ChatResult:
+        self.chat_calls.append([dict(message) for message in messages])
+        return ChatResult(self.response, PromptCacheMetadata(mode="auto"))
+
+    def embed(self, texts: list[str]) -> np.ndarray:
+        self.embed_calls.append(list(texts))
+        matrix = np.zeros((len(texts), self.dim), dtype=np.float64)
+        for row, _text in enumerate(texts):
+            matrix[row, 0] = 1.0
+        return matrix
+
+
+def real_ingest_config(tmp_path: Path, dim: int = 4) -> Config:
+    config = load_config(tmp_path, mock=False, env={})
+    return replace(
+        config,
+        embedding=replace(config.embedding, model="fake-embed", dim=dim),
+    )
+
+
+def test_real_ingest_uses_adapter_extraction_and_llm_v1_generator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("MODEL_NAME", "test-model")
+    monkeypatch.setenv("WIKIMEM_NOW", "2026-12-05")
+    write_raw(tmp_path, "缓存一致性协议.md", DEMO_RAW)
+    response = json.dumps(
+        {
+            "title": "缓存一致性协议",
+            "summary": "模型抽取的摘要。",
+            "points": ["模型要点一", "模型要点二"],
+        },
+        ensure_ascii=False,
+    )
+    adapter = FakeIngestAdapter(response)
+    config = real_ingest_config(tmp_path)
+
+    first = run_ingest(
+        workspace=tmp_path,
+        config=config,
+        raw_file=DEMO_RAW_PATH,
+        adapter=adapter,
+    )
+
+    assert first.status == "written"
+    assert first.created == ["缓存一致性协议"]
+    assert first.llm_calls == 1
+    assert first.cache_status == "fresh"
+    assert len(adapter.chat_calls) == 1
+    assert adapter.chat_calls[0][0]["role"] == "system"
+    mapping, body = _split_page_text(
+        (tmp_path / "wiki" / "缓存一致性协议.md").read_text(encoding="utf-8")
+    )
+    assert mapping["generator"] == "llm-v1"
+    assert mapping["title"] == "缓存一致性协议"
+    assert mapping["summary"] == "模型抽取的摘要。"
+    assert "模型要点一" in body and "模型要点二" in body
+
+    second = run_ingest(
+        workspace=tmp_path,
+        config=config,
+        raw_file=DEMO_RAW_PATH,
+        adapter=adapter,
+    )
+    assert second.status == "unchanged"
+    assert second.llm_calls == 0
+    assert len(adapter.chat_calls) == 1
+
+
+def test_real_ingest_invalid_extraction_is_llm_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("MODEL_NAME", "test-model")
+    write_raw(tmp_path, "缓存一致性协议.md", DEMO_RAW)
+    adapter = FakeIngestAdapter("not json at all")
+
+    with pytest.raises(LLMError) as error:
+        run_ingest(
+            workspace=tmp_path,
+            config=real_ingest_config(tmp_path),
+            raw_file=DEMO_RAW_PATH,
+            adapter=adapter,
+        )
+    assert error.value.exit_code == 4
+    assert not (tmp_path / "wiki" / "缓存一致性协议.md").exists()
+
+
+def test_real_ingest_missing_credentials_exits_two(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("MODEL_NAME", raising=False)
+    write_raw(tmp_path, "缓存一致性协议.md", DEMO_RAW)
+
+    with pytest.raises(MissingCredentialError) as error:
+        run_ingest(
+            workspace=tmp_path,
+            config=real_ingest_config(tmp_path),
+            raw_file=DEMO_RAW_PATH,
+        )
+    assert error.value.exit_code == 2

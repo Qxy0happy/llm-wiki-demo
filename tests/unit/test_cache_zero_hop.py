@@ -394,6 +394,24 @@ def test_s3_query_short_circuits_with_zero_tools(demo_workspace: Path) -> None:
     assert len(lines_after) == len(lines_before)
 
 
+def test_s3_human_output_marks_skipped_stages(demo_workspace: Path) -> None:
+    result = run_cli(
+        "query",
+        SCENARIO3,
+        "--workspace",
+        str(demo_workspace),
+        "--mock",
+        cwd=demo_workspace,
+    )
+    assert result.returncode == 0, result.stderr
+    output = result.stdout
+
+    for label in ("seeds bm25", "seeds vector", "seeds rrf", "cards", "listwise", "reads"):
+        assert f"{label}: skipped (0-hop)" in output
+    assert "answer:" in output
+    assert "[[cache]]" in output
+
+
 def test_s3_strict_exits_zero(demo_workspace: Path) -> None:
     result = run_cli(
         "query",

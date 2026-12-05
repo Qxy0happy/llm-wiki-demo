@@ -10,9 +10,16 @@ from typing import Any
 
 import yaml
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-GENERATOR = REPO_ROOT / "seed_demo_wiki.py"
-CALIBRATION = REPO_ROOT / "tests" / "fixtures" / "demo" / "demo-calibration.json"
+from support import demo
+
+from wikimem.cache_manager import build_static_prefix
+from wikimem.compiler import run_index
+from wikimem.config import load_config
+from wikimem.graph_engine import read_graph_metrics, scan_wiki
+
+REPO_ROOT = demo.REPO_ROOT
+GENERATOR = demo.GENERATOR
+CALIBRATION = demo.CALIBRATION
 
 EXTRA_RAW = "raw/缓存一致性协议.md"
 EXTRA_RAW_SHA256 = "cbf99b617257bb3dd62c7fc248066c77ea7acffa14277a8e87eda7b07cfc4073"
@@ -26,23 +33,7 @@ FRONTMATTER_KEYS = (
     "generator",
 )
 
-EXPECTED_ACCEPTANCE = {
-    "scenario1": {
-        "query": "全局排名与角色如何计算",
-        "hub": "arch",
-        "bridge": "bridge",
-    },
-    "scenario2": {
-        "query": "精确符号与图扩散怎样互补",
-        "seed_a": "bm25",
-        "seed_b": "ppr",
-        "bridge": "bridge",
-    },
-    "scenario3": {
-        "query": "分层缓存如何配合 PPR 预取",
-        "page": "cache",
-    },
-}
+EXPECTED_ACCEPTANCE = json.loads(demo.ACCEPTANCE.read_text(encoding="utf-8"))
 
 
 def clean_env() -> dict[str, str]:
@@ -206,3 +197,27 @@ def test_acceptance_json_is_exact(tmp_path: Path) -> None:
     assert list(payload["scenario2"]) == ["query", "seed_a", "seed_b", "bridge"]
     assert list(payload["scenario3"]) == ["query", "page"]
     assert text.endswith("\n") and not text.endswith("\n\n")
+
+
+def test_generated_artifact_prefix_has_source_anchors_and_is_byte_stable(
+    tmp_path: Path,
+) -> None:
+    """Inspect the real generated workspace, not a private copy of the JSON."""
+
+    demo.seed_workspace(tmp_path)
+    config = load_config(tmp_path, mock=True, env={})
+    run_index(workspace=tmp_path, config=config, top_n=20)
+    scan = scan_wiki(tmp_path)
+    metrics = read_graph_metrics(tmp_path)
+
+    prefix = build_static_prefix(scan.pages, metrics, config)
+    assert "raw/design.md:L5-L7" in prefix.text
+    assert "sources: raw/cache.md\n" in prefix.text
+    # path[:lines] anchors plus the 22 comment-only links (ADR 0001).
+    assert prefix.l1_tokens_est == 793
+    assert build_static_prefix(scan.pages, metrics, config) == prefix
+
+    run_index(workspace=tmp_path, config=config, top_n=20)
+    rebuilt = build_static_prefix(scan_wiki(tmp_path).pages, metrics, config)
+    assert rebuilt.sha256 == prefix.sha256
+    assert rebuilt.bytes == prefix.bytes

@@ -90,14 +90,17 @@ from dataclasses import replace
 
 import pytest
 
+from support import demo
+
 from wikimem.errors import ConfigError, StaleMetricsError
-from wikimem.graph_engine import compute_content_digest
+from wikimem.graph_engine import scan_wiki
 from wikimem.models import (
     ROLE_CORE,
     ROLE_MOC,
     GraphMetrics,
     Page,
     SourceRef,
+    compute_content_digest,
 )
 
 
@@ -189,10 +192,9 @@ def test_l1_blocks_render_full_body_title_and_sources(tmp_path: Path) -> None:
 
     assert prefix.l1_ids == ["a", "b"]
     assert "### [[a]] Alpha\n" in prefix.text
-    assert "role: 核心事实 · sources: raw/a.md, raw/b.md\n" in prefix.text
+    assert "role: 核心事实 · sources: raw/a.md:L1-L3, raw/b.md\n" in prefix.text
     assert "# Alpha\n\nbody line" in prefix.text
     assert "f" * 64 not in prefix.text
-    assert "L1-L3" not in prefix.text
     assert (
         "摘要不进 L1"
         not in prefix.text.split("## 2. L1 常驻正文")[1].split("### [[a]]")[0]
@@ -201,7 +203,13 @@ def test_l1_blocks_render_full_body_title_and_sources(tmp_path: Path) -> None:
         estimate_tokens(
             f"### [[{page.id}]] {page.title}\n"
             f"role: 核心事实 · sources: "
-            + (", ".join(source.path for source in page.sources) or "-")
+            + (
+                ", ".join(
+                    f"{source.path}:{source.lines}" if source.lines else source.path
+                    for source in page.sources
+                )
+                or "-"
+            )
             + f"\n\n{page.body.strip(chr(10))}\n\n"
         )
         for page in pages
@@ -309,6 +317,7 @@ def test_prefix_rejects_impossible_budget(tmp_path: Path) -> None:
 
 
 FIXTURES = Path(__file__).resolve().parent.parent / "fixtures"
+GOLDENS = json.loads((FIXTURES / "pure_goldens.json").read_text("utf-8"))
 
 
 APPENDIX_C_PAGES = {
@@ -405,27 +414,17 @@ def appendix_c_case() -> tuple[list[Page], GraphMetrics]:
     return pages, metrics
 
 
-def demo_case() -> tuple[list[Page], GraphMetrics]:
-    raw = json.loads((FIXTURES / "demo_calibration.json").read_text("utf-8"))
-    pages = [
-        Page(
-            id=entry["id"],
-            title=entry["title"],
-            summary=entry["summary"],
-            body=entry["body"],
-            sources=[
-                SourceRef(
-                    source["path"],
-                    source["sha256"],
-                    source.get("lines"),
-                )
-                for source in entry["frontmatter"].get("sources", [])
-            ],
-            role=entry["node_role"],
-            updated_at=entry["frontmatter"].get("updated_at"),
-        )
-        for entry in raw["pages"]
-    ]
+def demo_case(tmp_path: Path) -> tuple[list[Page], GraphMetrics]:
+    """The real generated demo artifact (page bytes, link overlay, anchors).
+
+    Metrics come from the calibration table because that table is authoritative
+    for the 20-page topology; ``content_digest`` is recomputed from the actual
+    generated pages.
+    """
+
+    demo.seed_workspace(tmp_path)
+    pages = scan_wiki(tmp_path).pages
+    raw = demo.load_calibration()
     metrics = GraphMetrics(
         pagerank={entry["id"]: entry["pagerank"] for entry in raw["pages"]},
         hits_hub={entry["id"]: entry["hits_hub"] for entry in raw["pages"]},
@@ -444,40 +443,25 @@ def test_appendix_c_nine_page_prefix_tokens(tmp_path: Path) -> None:
     pages, metrics = appendix_c_case()
     prefix = build_static_prefix(pages, metrics, cached_config(tmp_path))
 
-    assert prefix.l0_ids == [
-        "cache",
-        "bridge",
-        "bm25",
-        "guide",
-        "arch",
-        "ppr",
-        "edge",
-        "ingest",
-        "lint",
-    ]
-    assert prefix.l0_tokens_est == 257
-    assert prefix.l1_ids == [
-        "cache",
-        "bridge",
-        "bm25",
-        "guide",
-        "arch",
-        "ppr",
-        "edge",
-        "ingest",
-    ]
-    assert prefix.l1_tokens_est == 293
+    assert prefix.l0_ids == GOLDENS["prefix_9"]["l0_ids"]
+    assert prefix.l0_tokens_est == GOLDENS["prefix_9"]["l0_tokens_est"]
+    assert prefix.l1_ids == GOLDENS["prefix_9"]["l1_ids"]
+    assert prefix.l1_tokens_est == GOLDENS["prefix_9"]["l1_tokens_est"]
     assert prefix.truncated_l0 == []
     assert prefix.skipped_l1 == []
 
 
 def test_demo_twenty_page_prefix_tokens_and_index(tmp_path: Path) -> None:
-    pages, metrics = demo_case()
+    pages, metrics = demo_case(tmp_path)
     config = cached_config(tmp_path)
     prefix = build_static_prefix(pages, metrics, config)
 
+    # L1 renders ``path[:lines]`` (SPEC section 5.4) and the generated artifact
+    # appends 22 topology-only links as HTML comments, so the generated
+    # ``l1_tokens_est`` is 793.  DEMO-DATA's 737 was calibrated over path-only
+    # anchors and comment-free calibration bodies.
     assert prefix.l0_tokens_est == 556
-    assert prefix.l1_tokens_est == 737
+    assert prefix.l1_tokens_est == 793
     assert prefix.l0_ids == [
         "arch",
         "cache",
@@ -518,9 +502,9 @@ def test_demo_twenty_page_prefix_tokens_and_index(tmp_path: Path) -> None:
     assert cache["l1"]["pages"] == prefix.l1_ids
     assert cache["l1"]["pages"][1] == "cache"
     assert cache["l0"]["entries"] == 20
-    assert cache["prefix"]["tokens_est"] == (prefix.protocol_tokens_est + 556 + 737)
-    assert "raw/design.md:L5-L7" not in prefix.text
-    assert "raw/design.md" in prefix.text
+    assert cache["prefix"]["tokens_est"] == (prefix.protocol_tokens_est + 556 + 793)
+    assert "raw/design.md:L5-L7" in prefix.text
+    assert "sources: raw/cache.md\n" in prefix.text
 
 
 def test_appendix_c_prefix_hash_and_bytes(tmp_path: Path) -> None:
@@ -528,30 +512,28 @@ def test_appendix_c_prefix_hash_and_bytes(tmp_path: Path) -> None:
     config = cached_config(tmp_path)
     prefix = build_static_prefix(pages, metrics, config)
 
-    assert prefix.sha256 == (
-        "7aec9c97908b38962db7a8637bbf15255ba1868b44305903439534dc75c2df63"
-    )
-    assert prefix.bytes == 2088
+    assert prefix.sha256 == GOLDENS["prefix_9"]["sha256"]
+    assert prefix.bytes == GOLDENS["prefix_9"]["bytes"]
     assert prefix.bytes == len(prefix.text.encode("utf-8"))
     assert prefix.sha256 == hashlib.sha256(prefix.text.encode("utf-8")).hexdigest()
     assert build_static_prefix(pages, metrics, config) == prefix
 
 
 def test_demo_prefix_hash_and_bytes(tmp_path: Path) -> None:
-    pages, metrics = demo_case()
+    pages, metrics = demo_case(tmp_path)
     config = cached_config(tmp_path)
     prefix = build_static_prefix(pages, metrics, config)
 
     assert prefix.sha256 == (
-        "4009b6124b5e83b90728ebbd87306b6ed6f7bd56487db0aacf3f05bd090f6ad8"
+        "8d6149dce1f67a1f911a79ad9f594582e55a669ffcb5d4f17b13b96189df752f"
     )
-    assert prefix.bytes == 4519
+    assert prefix.bytes == 4676
     assert prefix.bytes == len(prefix.text.encode("utf-8"))
     assert build_static_prefix(pages, metrics, config).sha256 == prefix.sha256
 
 
 def test_prefix_ignores_query_time_updated_at_and_workspace(tmp_path: Path) -> None:
-    pages, metrics = demo_case()
+    pages, metrics = demo_case(tmp_path)
     config = cached_config(tmp_path)
     first = build_static_prefix(pages, metrics, config)
 
@@ -566,7 +548,7 @@ def test_prefix_ignores_query_time_updated_at_and_workspace(tmp_path: Path) -> N
 
 
 def test_prefix_changes_with_each_rendered_field(tmp_path: Path) -> None:
-    pages, metrics = demo_case()
+    pages, metrics = demo_case(tmp_path)
     config = cached_config(tmp_path)
     baseline = build_static_prefix(pages, metrics, config)
     by_id = {page.id: page for page in pages}
@@ -592,8 +574,8 @@ def test_prefix_changes_with_each_rendered_field(tmp_path: Path) -> None:
         != baseline.sha256
     )
 
-    # L1 renders ``path`` only, so a lines-only edit leaves the bytes unchanged;
-    # changing the path half of the path|lines anchor does change them.
+    # L1 renders ``path[:lines]``, so editing only the anchor lines still
+    # changes the prefix bytes.
     same_path = build_static_prefix(
         [
             replace(
@@ -606,4 +588,4 @@ def test_prefix_changes_with_each_rendered_field(tmp_path: Path) -> None:
         metrics,
         config,
     )
-    assert same_path.sha256 == baseline.sha256
+    assert same_path.sha256 != baseline.sha256

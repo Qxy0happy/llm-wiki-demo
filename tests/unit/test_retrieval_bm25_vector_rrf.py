@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -18,6 +19,12 @@ from wikimem.retrieval import (
     prepare_body,
     vector_ranking,
 )
+
+GOLDENS = json.loads(
+    (Path(__file__).resolve().parent.parent / "fixtures" / "pure_goldens.json").read_text(
+        encoding="utf-8"
+    )
+)["rrf_6"]
 
 DOCS = {
     "arch": ("系统架构", "整体分层架构与模块边界。", ""),
@@ -76,23 +83,17 @@ def test_six_document_rrf_matches_reference_and_weights_sum_to_one() -> None:
 
     fused = fuse_seeds(bm25_hits, vector_hits, rrf_k=60, top_k_seeds=5)
 
+    expected = GOLDENS["fused"]
     assert [(hit.node_id, hit.rrf_score) for hit in fused] == [
-        ("cache", 0.03252247488101534),
-        ("ppr", 0.03252247488101534),
-        ("arch", 0.031746031746031744),
-        ("edge", 0.015625),
+        (row["id"], row["rrf_score"]) for row in expected
     ]
     assert [hit.seed_weight for hit in fused] == pytest.approx(
-        [
-            0.28930472735927537,
-            0.28930472735927537,
-            0.2823978523352121,
-            0.1389926929462372,
-        ]
+        [row["seed_weight"] for row in expected]
     )
     assert sum(hit.seed_weight for hit in fused) == pytest.approx(1.0)
-    assert fused[0].bm25_rank == 2
-    assert fused[0].vector_rank == 1
+    assert fused[0].bm25_rank == expected[0]["bm25_rank"]
+    assert fused[0].vector_rank == expected[0]["vector_rank"]
+    assert [hit.node_id for hit in fused if hit.seed_weight > 0] == GOLDENS["seed_ids"]
 
 
 def test_empty_corpus_or_query_returns_no_hits() -> None:
