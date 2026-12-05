@@ -852,6 +852,38 @@ def _append_moc_link(
     return True
 
 
+def _merge_sources(
+    sources: Sequence[Mapping[str, Any]], raw_path: str, raw_sha256: str
+) -> list[dict[str, Any]]:
+    """Section 7.3: union old and new sources; same path takes the new hash."""
+
+    merged: list[dict[str, Any]] = []
+    replaced = False
+    for item in sources:
+        if not isinstance(item, Mapping):
+            continue
+        source = dict(item)
+        if source.get("path") == raw_path:
+            source["sha256"] = raw_sha256
+            replaced = True
+        merged.append(source)
+    if not replaced:
+        merged.append({"path": raw_path, "sha256": raw_sha256})
+    return merged
+
+
+def _with_old_updated_at(mapping: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy of ``mapping`` with its current ``updated_at`` (or none) restored."""
+
+    probe = dict(mapping)
+    old_updated = probe.get("updated_at")
+    if old_updated is None or not str(old_updated).strip():
+        probe.pop("updated_at", None)
+    else:
+        probe["updated_at"] = old_updated
+    return probe
+
+
 def _update_moc_provenance(
     workspace: Path,
     moc: Page,
@@ -859,18 +891,15 @@ def _update_moc_provenance(
     raw_sha256: str,
     compile_date: str,
 ) -> bool:
+    """Section 7.2: MOC owners only refresh the matching source's provenance."""
+
     text = _read_page_text(workspace, moc)
     mapping, body = _split_page_text(text)
-    sources = []
-    for item in mapping.get("sources") or []:
-        if not isinstance(item, Mapping):
-            continue
-        source = dict(item)
-        if source.get("path") == raw_path:
-            source["sha256"] = raw_sha256
-        sources.append(source)
+    sources = _merge_sources(mapping.get("sources") or [], raw_path, raw_sha256)
     updated = dict(mapping)
     updated["sources"] = sources
+    if _render_page_text(_with_old_updated_at(updated), body) == text:
+        return False
     updated["updated_at"] = _max_date(mapping.get("updated_at"), compile_date)
     rendered = _render_page_text(updated, body)
     if rendered == text:
@@ -885,17 +914,23 @@ def _render_content_update(
     fields: Mapping[str, Any],
     body: str,
     compile_date: str,
+    *,
+    raw_path: str,
+    raw_sha256: str,
 ) -> str | None:
+    """Render an updated page, or ``None`` when its bytes would not change."""
+
     text = _read_page_text(workspace, page)
     mapping, _old_body = _split_page_text(text)
-    old_updated = mapping.get("updated_at")
+    old_sources = mapping.get("sources")
+    if not isinstance(old_sources, list):
+        old_sources = [_source_dict(source) for source in page.sources]
     merged = dict(mapping)
     merged.update(fields)
-    provisional = dict(merged)
-    provisional["updated_at"] = str(old_updated) if old_updated else compile_date
-    if _render_page_text(provisional, body) == text:
+    merged["sources"] = _merge_sources(old_sources, raw_path, raw_sha256)
+    if _render_page_text(_with_old_updated_at(merged), body) == text:
         return None
-    merged["updated_at"] = _max_date(old_updated, compile_date)
+    merged["updated_at"] = _max_date(mapping.get("updated_at"), compile_date)
     return _render_page_text(merged, body)
 
 
@@ -962,7 +997,16 @@ def _select_mocs(
 
 
 def run_ingest(*, workspace: Path, config: Config, raw_file: str) -> IngestReport:
-    """Compile one raw document into the wiki (section 7)."""
+    """Compile one raw document into the wiki (section 7).
+
+    Owner pages whose stored source hash differs from the current raw are
+    refreshed up to the per-run write budget (section 7.5); the remainder is
+    reported as ``pending``.  Writes use ``.<name>.md.tmp`` plus
+    ``os.replace`` and never rename an existing page.
+
+    Concurrency is intentionally unsupported: there is no lock, and two
+    concurrent ingests are last-writer-wins for both pages and cache files.
+    """
 
     workspace = Path(workspace)
     raw_path, text, raw_sha256 = _load_ingest_raw(workspace, raw_file)
@@ -1079,10 +1123,9 @@ def run_ingest(*, workspace: Path, config: Config, raw_file: str) -> IngestRepor
             pending.append(page.id)
             return False
         extracted_title, extracted_summary, points = _mock_extract(text, stem)
-        display_title = _display_title(extracted_title)
         display_summary = _display_summary(extracted_summary, extracted_title)
         body, removed, repaired = _mock_body(
-            title=display_title,
+            title=page.title,
             summary=display_summary,
             points=points,
             related=related_for(page.id),
@@ -1091,13 +1134,16 @@ def run_ingest(*, workspace: Path, config: Config, raw_file: str) -> IngestRepor
             table=table,
             cap=cap,
         )
-        fields = {
-            "title": display_title,
-            "summary": display_summary,
-            "sources": [_source_dict(SourceRef(raw_path, raw_sha256))],
-            "generator": _MOCK_GENERATOR,
-        }
-        rendered = _render_content_update(workspace, page, fields, body, compile_date)
+        fields = {"summary": display_summary}
+        rendered = _render_content_update(
+            workspace,
+            page,
+            fields,
+            body,
+            compile_date,
+            raw_path=raw_path,
+            raw_sha256=raw_sha256,
+        )
         if rendered is None:
             return False
         _atomic_write(workspace / page.path, rendered)
@@ -1106,7 +1152,7 @@ def run_ingest(*, workspace: Path, config: Config, raw_file: str) -> IngestRepor
         total_writes += 1
         removed_links += removed
         repaired_anchors += repaired
-        targets.append((page.id, display_summary, display_title))
+        targets.append((page.id, display_summary, page.title))
         return True
 
     if owners:
