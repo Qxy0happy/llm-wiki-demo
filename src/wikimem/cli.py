@@ -391,6 +391,53 @@ def _format_status_human(payload: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _format_index_human(payload: dict[str, Any]) -> str:
+    graph = payload["graph"]
+    hits = payload["hits"]
+    pagerank = payload["pagerank"]
+    embeddings = payload["embeddings"]
+    cache = payload["cache"]
+    roles = hits["roles"]
+    sha = cache["prefix_sha256"]
+    short_sha = f"{sha[:6]}…{sha[-4:]}" if sha else "(none)"
+    top = ", ".join(
+        f"{entry['id']}={entry['score']:.4f}" for entry in pagerank["top"]
+    ) or "(none)"
+    lines = [
+        f"WikiMem index · mock={'true' if payload['mock'] else 'false'} "
+        f"status={payload['status']}",
+        (
+            "graph: "
+            f"nodes={graph['nodes']} edges={graph['edges_directed']} "
+            f"bidirectional={graph['edges_bidirectional']} "
+            f"components={graph['components']} isolated={graph['isolated']} "
+            f"dead_links={graph['dead_links']}"
+        ),
+        (
+            f"hits: converged={'true' if hits['converged'] else 'false'} "
+            f"iterations={hits['iterations']} "
+            f"degenerate={'true' if hits['degenerate'] else 'false'}"
+        ),
+        f"roles: MOC/综述={roles['MOC/综述']} 核心事实={roles['核心事实']}",
+        f"pagerank: alpha={pagerank['alpha']:.4f} top={top}",
+        (
+            f"embeddings: mode={embeddings['mode']} model={embeddings['model']} "
+            f"dim={embeddings['dim']} rows={embeddings['rows']} "
+            f"rebuilt={'true' if embeddings['rebuilt'] else 'false'}"
+        ),
+        (
+            f"cache: l0={cache['l0_entries']} l1={cache['l1_pages']} "
+            f"prefix={short_sha} bytes={cache['prefix_bytes']} "
+            f"tokens={cache['prefix_tokens_est']}"
+        ),
+    ]
+    if payload["skipped"]:
+        lines.append(f"skipped: {len(payload['skipped'])}")
+    if payload["warnings"]:
+        lines.append("warnings: " + ", ".join(payload["warnings"]))
+    return "\n".join(lines)
+
+
 # ---------------------------------------------------------------------------
 # Dispatch
 # ---------------------------------------------------------------------------
@@ -428,12 +475,8 @@ def _dispatch(args: argparse.Namespace) -> int:
         if json_output:
             _write_json(payload)
         else:
-            sys.stdout.write(
-                f"WikiMem index · mock={'true' if payload['mock'] else 'false'} "
-                f"nodes={payload['graph'].get('nodes', 0)} "
-                f"edges={payload['graph'].get('edges_directed', 0)}\n"
-            )
-        return int(ExitCode.OK)
+            sys.stdout.write(_format_index_human(payload) + "\n")
+        return int(ExitCode.FAILURE) if payload["skipped"] else int(ExitCode.OK)
 
     if command == "query":
         from .agent import run_query

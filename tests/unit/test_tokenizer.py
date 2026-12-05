@@ -52,3 +52,27 @@ def test_is_cjk_ranges() -> None:
     assert is_cjk("\U00020000")
     assert not is_cjk("a")
     assert not is_cjk("。")
+
+
+def test_tokenize_golden_examples() -> None:
+    from wikimem.tokenizer import tokenize
+
+    assert tokenize("BM25 检索") == ["bm25", "检索"]
+    assert tokenize("系统架构") == ["系统", "统架", "架构"]
+    assert tokenize("图") == ["图"]
+    assert tokenize("L0/L1，ＡＰＩ！") == ["l0", "l1", "api"]
+    assert tokenize("，。") == []
+
+
+def test_tokenize_keeps_repeats_and_skips_separators() -> None:
+    from wikimem.tokenizer import tokenize
+
+    assert tokenize("a_b a-b") == ["a", "b", "a", "b"]
+    assert tokenize("") == []
+    assert tokenize("!!! ???") == []
+
+
+def test_tokenize_cjk_bigrams_do_not_cross_runs() -> None:
+    from wikimem.tokenizer import tokenize
+
+    assert tokenize("图 系统") == ["图", "系统"]
