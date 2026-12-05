@@ -449,6 +449,92 @@ def _format_lint_human(payload: dict[str, Any]) -> str:
 
 
 # ---------------------------------------------------------------------------
+# query
+# ---------------------------------------------------------------------------
+
+
+def _format_query_human(payload: dict[str, Any]) -> str:
+    from .agent import render_cards
+
+    trace = payload["trace"]
+    seed_recall = trace.get("seed_recall") or {}
+    cards = trace.get("cards") or []
+
+    def route_line(label: str, hits: list[dict[str, Any]], key: str) -> str:
+        rendered = ", ".join(
+            f"{hit['id']}={hit[key]:.4f}" for hit in hits
+        ) or "(none)"
+        return f"seeds {label}: {rendered}"
+
+    lines = [
+        f"WikiMem query · mock={'true' if trace['mode'] == 'mock' else 'false'} "
+        f"status={trace['status']}",
+        f"query: {trace['query']}",
+        f"tokens: {trace['n_tokens']} [{' '.join(trace['tokens'])}]",
+        route_line("bm25", seed_recall.get("bm25_ranking") or [], "score"),
+        route_line("vector", seed_recall.get("vector_ranking") or [], "score"),
+        route_line("rrf", seed_recall.get("rrf") or [], "rrf_score"),
+        (
+            f"cards: {len(cards)}/{trace.get('card_total', 0)} "
+            f"truncated={'true' if trace.get('card_truncated') else 'false'}"
+        ),
+    ]
+    rendered = render_cards([_card_from_dict(card) for card in cards])
+    if rendered:
+        lines.extend(rendered.split("\n\n"))
+    listwise = trace.get("listwise") or {}
+    lines.append(
+        "listwise: selected="
+        + (", ".join(listwise.get("selected") or []) or "(none)")
+        + f" source={listwise.get('source', '-')} "
+        + f"forced={'true' if listwise.get('forced') else 'false'}"
+    )
+    reads = trace.get("reads") or []
+    pages_read = sorted(
+        {
+            doc_id
+            for entry in reads
+            if entry.get("tool") == "read_wiki_pages"
+            for doc_id in (entry.get("returned") or [])
+        }
+    )
+    lines.append(
+        f"reads: rounds={trace.get('read_rounds', 0)} "
+        f"pages={len(pages_read)} calls={trace.get('tool_calls', {}).get('total', 0)}"
+    )
+    citation = trace.get("citation") or {}
+    lines.append(
+        "citation: cited=" + (", ".join(citation.get("cited") or []) or "(none)")
+        + " unread=" + (", ".join(citation.get("unread") or []) or "(none)")
+        + " unknown=" + (", ".join(citation.get("unknown") or []) or "(none)")
+    )
+    lines.append("answer:")
+    lines.append(payload["answer"])
+    decision = trace.get("decision_sha256") or ""
+    short = f"{decision[:12]}…{decision[-4:]}" if decision else "(none)"
+    lines.append(
+        f"trace: status={trace['status']} decision={short} "
+        f"read_rounds={trace.get('read_rounds', 0)}"
+    )
+    return "\n".join(lines)
+
+
+def _card_from_dict(payload: dict[str, Any]) -> Any:
+    from .models import CandidateCard
+
+    return CandidateCard(
+        id=payload["id"],
+        title=payload["title"],
+        summary=payload["summary"],
+        role=payload["role"],
+        ppr_score=payload["ppr_score"],
+        is_seed=payload["is_seed"],
+        in_links_count=payload["in_links_count"],
+        out_links_count=payload["out_links_count"],
+    )
+
+
+# ---------------------------------------------------------------------------
 # Dispatch
 # ---------------------------------------------------------------------------
 
@@ -506,7 +592,15 @@ def _dispatch(args: argparse.Namespace) -> int:
         if json_output:
             _write_json(payload)
         else:
-            sys.stdout.write(payload["answer"].rstrip("\n") + "\n")
+            sys.stdout.write(_format_query_human(payload) + "\n")
+        trace = payload["trace"] or {}
+        citation = trace.get("citation") or {}
+        if bool(args.strict) and (
+            trace.get("status") == "forced"
+            or bool(citation.get("unread"))
+            or bool(citation.get("unknown"))
+        ):
+            return int(ExitCode.FAILURE)
         return int(ExitCode.OK)
 
     if command == "ingest":

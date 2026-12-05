@@ -1,8 +1,4 @@
-"""BM25/vector/RRF retrieval and ``embeddings.npz`` handling.
-
-This change delivers the mock page-embedding cache; BM25, RRF, and the real
-embedding adapter belong to later changes.
-"""
+"""BM25/vector/RRF retrieval and ``embeddings.npz`` handling."""
 
 from __future__ import annotations
 
@@ -10,17 +6,19 @@ import hashlib
 import json
 import math
 import os
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+from rank_bm25 import BM25Okapi
 
 from .config import EMBEDDINGS_FILE, TOKENIZER_VERSION
-from .errors import InternalError
-from .models import Page
-from .tokenizer import tokenize
+from .errors import InternalError, StaleMetricsError
+from .models import Config, Page, RouteHit, SeedHit, SeedRecallResult
+from .tokenizer import norm, tokenize
 
 #: Fixed identity of the deterministic mock embedding model.
 MOCK_MODEL = "mock-tf-v1"
@@ -250,3 +248,239 @@ def ensure_mock_embeddings(workspace: Path, pages: Sequence[Page]) -> EmbeddingT
             )
     _write_npz(path, expected)
     return _table_from_payload(expected, rebuilt=True, reason=reason)
+
+
+# ---------------------------------------------------------------------------
+# Read-only loading for ``query``
+# ---------------------------------------------------------------------------
+
+
+def load_mock_embeddings(workspace: Path, pages: Sequence[Page]) -> EmbeddingTable:
+    """Load ``embeddings.npz`` for a query without ever rebuilding it.
+
+    Missing, damaged, identity-mismatched, or digest-mismatched caches raise
+    :class:`StaleMetricsError` so the CLI can exit 3 and point at ``index``.
+    """
+
+    path = Path(workspace) / EMBEDDINGS_FILE
+    expected = build_mock_payload(pages)
+    stored = _read_npz(path)
+    if stored is None:
+        reason = "missing" if not path.exists() else "damaged"
+        raise StaleMetricsError(
+            f"embeddings cache is {reason}",
+            hint="run 'wikimem index' to rebuild the caches",
+        )
+    reason = _mismatch_reason(stored, expected)
+    if reason is not None:
+        raise StaleMetricsError(
+            f"embeddings cache is {reason}",
+            hint="run 'wikimem index' to rebuild the caches",
+        )
+    return EmbeddingTable(
+        mode="mock",
+        model=MOCK_MODEL,
+        dim=len(stored["vocab"]),
+        ids=stored["ids"],
+        hashes=stored["hashes"],
+        vocab=stored["vocab"],
+        vectors=stored["vectors"],
+        content_hash=stored["content_hash"],
+        rebuilt=False,
+        reason=None,
+    )
+
+
+# ---------------------------------------------------------------------------
+# BM25 route (section 4.2)
+# ---------------------------------------------------------------------------
+
+_FRONTMATTER_RE = re.compile(r"\A---[^\n]*\n.*?\n---[ \t]*(?:\n|\Z)", re.DOTALL)
+_WIKI_LINK_RE = re.compile(
+    r"!?\[\[([^\[\]\|\n]*?)(?:#([^\[\]\|\n]*))?(?:\|([^\[\]\n]*))?\]\]"
+)
+_MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\([^)]*\)")
+_MD_LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+_HTML_TAG_RE = re.compile(r"<[^>]*>")
+
+
+def _strip_frontmatter(text: str) -> str:
+    if not text.startswith("---"):
+        return text
+    match = _FRONTMATTER_RE.match(text)
+    return text[match.end() :] if match else text
+
+
+def prepare_body(body: str) -> str:
+    """BM25-only body preprocessing from section 4.2."""
+
+    text = norm(body)
+
+    def wiki(match: re.Match[str]) -> str:
+        target = match.group(1).strip()
+        anchor = (match.group(2) or "").strip()
+        label = (match.group(3) or "").strip()
+        if label:
+            return f"{label} {target}"
+        if anchor:
+            return f"{target} {anchor}"
+        return target
+
+    text = _strip_frontmatter(text)
+    text = _WIKI_LINK_RE.sub(wiki, text)
+    text = _MD_IMAGE_RE.sub(lambda match: match.group(1), text)
+    text = _MD_LINK_RE.sub(lambda match: match.group(1), text)
+    return _HTML_TAG_RE.sub(" ", text)
+
+
+def _bm25_corpus(page: Page, config: Config) -> list[str]:
+    retrieval = config.retrieval
+    return (
+        tokenize(page.title) * retrieval.bm25_title_repeat
+        + tokenize(page.summary) * retrieval.bm25_summary_repeat
+        + tokenize(prepare_body(page.body)) * retrieval.bm25_body_repeat
+    )
+
+
+def bm25_ranking(
+    pages: Sequence[Page], query: str, config: Config, *, top_n: int | None = None
+) -> list[RouteHit]:
+    """Positive BM25 hits sorted by ``(-score, id)`` and truncated to 20."""
+
+    query_tokens = tokenize(query)
+    ordered = sorted(pages, key=lambda page: page.id)
+    if not ordered or not query_tokens:
+        return []
+    corpus = [_bm25_corpus(page, config) for page in ordered]
+    if not any(corpus):
+        return []
+    retrieval = config.retrieval
+    bm25 = BM25Okapi(
+        corpus,
+        k1=retrieval.bm25_k1,
+        b=retrieval.bm25_b,
+        epsilon=retrieval.bm25_epsilon,
+    )
+    scores = bm25.get_scores(query_tokens)
+    ranked = [
+        (page.id, float(score))
+        for page, score in zip(ordered, scores)
+        if float(score) > 0.0
+    ]
+    ranked.sort(key=lambda item: (-item[1], item[0]))
+    limit = retrieval.bm25_top_n if top_n is None else top_n
+    return [
+        RouteHit(id=node, score=score, rank=position)
+        for position, (node, score) in enumerate(ranked[:limit], start=1)
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Mock vector route (section 4.3) and RRF fusion (section 4.4)
+# ---------------------------------------------------------------------------
+
+
+def vector_ranking(
+    table: EmbeddingTable, query: str, config: Config, *, top_n: int | None = None
+) -> list[RouteHit]:
+    """Positive mock-vector hits sorted by ``(-sim, id)`` and truncated to 20."""
+
+    query_tokens = tokenize(query)
+    if not query_tokens or table.vectors.size == 0 or not table.vocab:
+        return []
+    positions = {token: position for position, token in enumerate(table.vocab)}
+    vector = np.zeros(len(table.vocab), dtype=np.float64)
+    for token in query_tokens:
+        position = positions.get(token)
+        if position is not None:
+            vector[position] += 1.0
+    norm_value = math.sqrt(float(np.dot(vector, vector)))
+    if norm_value == 0.0:
+        return []
+    vector = vector / norm_value
+    similarities = (table.vectors * vector).sum(axis=1)
+    ranked = [
+        (node, float(similarity))
+        for node, similarity in zip(table.ids, similarities)
+        if float(similarity) > 0.0
+    ]
+    ranked.sort(key=lambda item: (-item[1], item[0]))
+    limit = config.retrieval.vector_top_n if top_n is None else top_n
+    return [
+        RouteHit(id=node, score=score, rank=position)
+        for position, (node, score) in enumerate(ranked[:limit], start=1)
+    ]
+
+
+def fuse_seeds(
+    bm25_ranking: Sequence[RouteHit],
+    vector_ranking: Sequence[RouteHit],
+    *,
+    rrf_k: int = 60,
+    top_k_seeds: int = 5,
+) -> list[SeedHit]:
+    """Reciprocal-rank fusion over both routes (union, sorted by score)."""
+
+    bm25_by_id = {hit.id: hit for hit in bm25_ranking}
+    vector_by_id = {hit.id: hit for hit in vector_ranking}
+    scores: dict[str, float] = {}
+    for hit in bm25_ranking:
+        scores[hit.id] = scores.get(hit.id, 0.0) + 1.0 / (rrf_k + hit.rank)
+    for hit in vector_ranking:
+        scores[hit.id] = scores.get(hit.id, 0.0) + 1.0 / (rrf_k + hit.rank)
+    ordered = sorted(scores.items(), key=lambda item: (-item[1], item[0]))
+    selected = [node for node, _ in ordered[:top_k_seeds]]
+    total = sum(score for node, score in ordered if node in set(selected))
+    hits: list[SeedHit] = []
+    for node, score in ordered:
+        bm25_hit = bm25_by_id.get(node)
+        vector_hit = vector_by_id.get(node)
+        hits.append(
+            SeedHit(
+                node_id=node,
+                rrf_score=score,
+                seed_weight=(score / total)
+                if node in selected and total > 0.0
+                else 0.0,
+                bm25_rank=bm25_hit.rank if bm25_hit is not None else None,
+                bm25_score=bm25_hit.score if bm25_hit is not None else None,
+                vector_rank=vector_hit.rank if vector_hit is not None else None,
+                vector_score=vector_hit.score if vector_hit is not None else None,
+            )
+        )
+    return hits
+
+
+def build_seed_recall(
+    pages: Sequence[Page],
+    table: EmbeddingTable,
+    query: str,
+    config: Config,
+    *,
+    top_k: int | None = None,
+) -> SeedRecallResult:
+    """Run both recall routes and fuse them into seeds."""
+
+    retrieval = config.retrieval
+    bm25_hits = bm25_ranking(pages, query, config)
+    vector_hits = vector_ranking(table, query, config)
+    rrf = fuse_seeds(
+        bm25_hits,
+        vector_hits,
+        rrf_k=retrieval.rrf_k,
+        top_k_seeds=retrieval.top_k_seeds if top_k is None else top_k,
+    )
+    empty_routes = [
+        name
+        for name, ranking in (("bm25", bm25_hits), ("vector", vector_hits))
+        if not ranking
+    ]
+    fallback = "no_seeds" if not rrf else None
+    return SeedRecallResult(
+        bm25_ranking=bm25_hits,
+        vector_ranking=vector_hits,
+        rrf=rrf,
+        rrf_k=retrieval.rrf_k,
+        empty_routes=empty_routes,
+        fallback=fallback,
+    )
