@@ -199,11 +199,17 @@ def test_query_top_n_upper_bound(tmp_path: Path) -> None:
     )
 
 
-def test_unimplemented_commands_report_internal_error(tmp_path: Path) -> None:
+def test_query_without_index_reports_stale_cache(tmp_path: Path) -> None:
     workspace = empty_workspace(tmp_path)
     result = run_cli("query", "hello", "--mock", "--json", cwd=workspace)
-    assert result.returncode == 4
-    assert parse_single_json_document(result.stdout)["error"]["code"] == "internal"
+    assert result.returncode == 3
+    payload = parse_single_json_document(result.stdout)
+    assert payload["error"]["code"] == "stale_index"
+    assert "wikimem index" in payload["error"]["hint"]
+
+
+def test_ingest_still_reports_internal_error(tmp_path: Path) -> None:
+    workspace = empty_workspace(tmp_path)
     result = run_cli("ingest", "raw/a.txt", "--mock", "--json", cwd=workspace)
     assert result.returncode == 4
     assert parse_single_json_document(result.stdout)["error"]["code"] == "internal"
