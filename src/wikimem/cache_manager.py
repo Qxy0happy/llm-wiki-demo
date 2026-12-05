@@ -60,10 +60,13 @@ def _render_summary(page: Page, cache_config: CacheConfig) -> str:
 
 
 def _render_sources(page: Page) -> str:
-    rendered = [
-        source.path + (f":{source.lines}" if source.lines else "")
-        for source in page.sources
-    ]
+    """Render the source paths only.
+
+    ``lines`` and ``sha256`` stay out of the L1 text: the calibration constant
+    ``l1_tokens_est=737`` is defined over ``path``-only anchors.
+    """
+
+    rendered = [source.path for source in page.sources]
     return ", ".join(rendered) if rendered else "-"
 
 
@@ -77,13 +80,16 @@ def render_l0_entry(page: Page, role: str, cache_config: CacheConfig) -> str:
     return entry
 
 
+def _body_text(page: Page) -> str:
+    return norm(page.body).strip("\n")
+
+
 def render_l1_block(page: Page, role: str, cache_config: CacheConfig) -> str:
     """One full-page L1 block; the body is never truncated."""
 
     header = f"### [[{page.id}]] {_render_title(page, cache_config)}"
     meta = f"role: {role} · sources: {_render_sources(page)}"
-    body = norm(page.body).strip("\n")
-    return f"{header}\n{meta}\n\n{body}"
+    return f"{header}\n{meta}\n\n{_body_text(page)}"
 
 
 def _validate_metrics(pages: Sequence[Page], metrics: GraphMetrics | None) -> None:
@@ -110,6 +116,12 @@ def _validate_metrics(pages: Sequence[Page], metrics: GraphMetrics | None) -> No
                 f"graph metrics are missing page {page.id!r}",
                 hint="run 'wikimem index' to rebuild the caches",
             )
+    ids = {page.id for page in pages}
+    if set(metrics.pagerank) != ids or set(metrics.node_role) != ids:
+        raise StaleMetricsError(
+            "graph metrics do not cover exactly the current pages",
+            hint="run 'wikimem index' to rebuild the caches",
+        )
 
 
 def _check_header_budget(header: str, budget: int, label: str) -> int:
@@ -161,7 +173,7 @@ def build_static_prefix(
     for page in order:
         if len(l1_ids) >= cache_config.l1_max_pages:
             break
-        body = norm(page.body).strip("\n")
+        body = _body_text(page)
         if not body:
             skipped_l1.append(f"empty_body:{page.id}")
             continue
@@ -213,7 +225,7 @@ def cache_section(prefix: StaticPrefix, cache_config: CacheConfig) -> dict[str, 
             "truncated": list(prefix.truncated_l0),
         },
         "l1": {
-            "pages": len(prefix.l1_ids),
+            "pages": list(prefix.l1_ids),
             "tokens_est": prefix.l1_tokens_est,
             "budget_tokens": l1_budget,
             "utilization": (prefix.l1_tokens_est / l1_budget) if l1_budget > 0 else 0.0,

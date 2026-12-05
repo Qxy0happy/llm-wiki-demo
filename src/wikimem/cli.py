@@ -11,13 +11,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, NoReturn
 
-from .cache_manager import build_static_prefix, empty_cache_section
-from .config import (
-    SCHEMA_VERSION,
-    WIKI_DIR,
-    effective_status_config,
-    load_config,
-)
+from .config import SCHEMA_VERSION, load_config
 from .errors import (
     ExitCode,
     InputError,
@@ -297,60 +291,28 @@ def _report_error(exc: WikimemError, command: str, json_requested: bool) -> None
 # ---------------------------------------------------------------------------
 
 
-def _wiki_page_files(wiki: Path) -> list[Path]:
-    if not wiki.is_dir():
-        return []
-    files = [
-        entry
-        for entry in wiki.iterdir()
-        if entry.is_file()
-        and entry.name.endswith(".md")
-        and not entry.name.startswith(".")
-        and not entry.name.endswith(".tmp")
-    ]
-    return sorted(files, key=lambda path: path.name)
+def _status_payload(workspace: Path, cli_mock: bool, top_n: int) -> dict[str, Any]:
+    from .compiler import run_status
 
-
-def _status_payload(workspace: Path, cli_mock: bool) -> dict[str, Any]:
     config = load_config(workspace, mock=cli_mock)
-    wiki = workspace / WIKI_DIR
-    if not wiki.is_dir():
-        raise InputError(
-            "workspace has no wiki/ directory",
-            code="wiki_not_found",
-            hint="create wiki/ and add Markdown pages",
-        )
-    if _wiki_page_files(wiki):
-        raise InternalError("status for a non-empty wiki is not implemented yet")
+    return run_status(workspace=workspace, config=config, top_n=top_n)
 
-    prefix = build_static_prefix([], None, config)
-    cache = empty_cache_section(prefix, config.cache)
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "mock": config.mock,
-        "workspace": str(workspace),
-        "graph": {
-            "nodes": 0,
-            "edges_directed": 0,
-            "edges_bidirectional": 0,
-            "isolated": 0,
-            "dead_links": 0,
-            "components": 0,
-        },
-        "hits": {
-            "converged": True,
-            "iterations": 0,
-            "degenerate": True,
-            "roles": {"MOC/综述": 0, "核心事实": 0},
-        },
-        "graph_metrics": {
-            "pagerank": {"alpha": config.graph.pagerank_alpha, "top": []},
-            "hub": {"top": []},
-            "authority": {"top": []},
-        },
-        "cache": cache,
-        "config": effective_status_config(config),
-    }
+
+def _score_top(entries: list[dict[str, Any]]) -> str:
+    return (
+        ", ".join(f"{entry['id']}={entry['score']:.4f}" for entry in entries)
+        or "(none)"
+    )
+
+
+def _id_list(ids: list[str], limit: int = 20) -> str:
+    if not ids:
+        return "(none)"
+    shown = ids[:limit]
+    text = ", ".join(shown)
+    if len(ids) > limit:
+        text += f" …(+{len(ids) - limit})"
+    return text
 
 
 def _format_status_human(payload: dict[str, Any]) -> str:
@@ -359,13 +321,11 @@ def _format_status_human(payload: dict[str, Any]) -> str:
     metrics = payload["graph_metrics"]
     cache = payload["cache"]
     roles = hits["roles"]
-    top_pagerank = metrics["pagerank"]["top"]
-    pagerank_text = (
-        ", ".join(f"{entry['id']}={entry['score']:.4f}" for entry in top_pagerank)
-        or "(none)"
-    )
     sha = cache["prefix"]["sha256"]
     short_sha = f"{sha[:6]}…{sha[-4:]}" if sha else "(none)"
+    l0 = cache["l0"]
+    l1 = cache["l1"]
+    prefix = cache["prefix"]
     lines = [
         f"WikiMem status · mock={'true' if payload['mock'] else 'false'}",
         (
@@ -380,13 +340,22 @@ def _format_status_human(payload: dict[str, Any]) -> str:
             f"degenerate={'true' if hits['degenerate'] else 'false'}"
         ),
         f"roles: MOC/综述={roles['MOC/综述']} 核心事实={roles['核心事实']}",
-        f"pagerank: alpha={metrics['pagerank']['alpha']:.4f} top={pagerank_text}",
-        "hub: top=(none)",
-        "authority: top=(none)",
         (
-            f"cache: l0={cache['l0']['entries']} l1={cache['l1']['pages']} "
-            f"prefix={short_sha} stale={'true' if cache['stale'] else 'false'}"
+            f"pagerank: alpha={metrics['pagerank']['alpha']:.4f} "
+            f"top={_score_top(metrics['pagerank']['top'])}"
         ),
+        f"hub: top={_score_top(metrics['hub']['top'])}",
+        f"authority: top={_score_top(metrics['authority']['top'])}",
+        (
+            f"cache: l0={l0['entries']} entries {l0['tokens_est']}/"
+            f"{l0['budget_tokens']} tokens l1={len(l1['pages'])} pages "
+            f"{l1['tokens_est']}/{l1['budget_tokens']} tokens "
+            f"prefix={short_sha} bytes={prefix['bytes']} "
+            f"tokens={prefix['tokens_est']} "
+            f"stale={'true' if cache['stale'] else 'false'}"
+        ),
+        f"l0: {_id_list(l0['ids'])}",
+        f"l1: {_id_list(l1['pages'])}",
     ]
     return "\n".join(lines)
 
@@ -400,9 +369,10 @@ def _format_index_human(payload: dict[str, Any]) -> str:
     roles = hits["roles"]
     sha = cache["prefix_sha256"]
     short_sha = f"{sha[:6]}…{sha[-4:]}" if sha else "(none)"
-    top = ", ".join(
-        f"{entry['id']}={entry['score']:.4f}" for entry in pagerank["top"]
-    ) or "(none)"
+    top = (
+        ", ".join(f"{entry['id']}={entry['score']:.4f}" for entry in pagerank["top"])
+        or "(none)"
+    )
     lines = [
         f"WikiMem index · mock={'true' if payload['mock'] else 'false'} "
         f"status={payload['status']}",
@@ -458,7 +428,7 @@ def _dispatch(args: argparse.Namespace) -> int:
     mock_flag = bool(getattr(args, "mock", False))
 
     if command == "status":
-        payload = _status_payload(workspace, mock_flag)
+        payload = _status_payload(workspace, mock_flag, int(top_n or 0))
         if json_output:
             _write_json(payload)
         else:
