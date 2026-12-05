@@ -92,6 +92,21 @@ def render_l1_block(page: Page, role: str, cache_config: CacheConfig) -> str:
     return f"{header}\n{meta}\n\n{_body_text(page)}"
 
 
+def visible_texts(page: Page, cache_config: CacheConfig) -> tuple[str, str, str]:
+    """The rendered title, summary, and body the 0-hop gate may inspect.
+
+    Only these three fields are visible in the prefix: the L1 block shows the
+    title and body, and the same page's L0 entry shows the title and summary.
+    The page id, roles, sources, and frontmatter never count (section 5.6).
+    """
+
+    return (
+        _render_title(page, cache_config),
+        _render_summary(page, cache_config),
+        _body_text(page),
+    )
+
+
 def _validate_metrics(pages: Sequence[Page], metrics: GraphMetrics | None) -> None:
     if not pages:
         return
@@ -268,4 +283,5 @@ __all__ = [
     "protocol_text",
     "render_l0_entry",
     "render_l1_block",
+    "visible_texts",
 ]

@@ -8,8 +8,8 @@ import pytest
 from wikimem.agent import run_query
 from wikimem.compiler import run_index
 from wikimem.config import load_config
-from wikimem.models import Config
 from wikimem.errors import StaleMetricsError
+from wikimem.models import Config
 
 TRACE_FILE = Path(".wikimem") / "traces" / "query.jsonl"
 
@@ -55,8 +55,11 @@ def test_query_returns_answer_cards_seeds_reads_and_trace(tmp_path: Path) -> Non
     assert trace.zero_hop is False and trace.hop == 1
     assert trace.zero_hop_gate is not None
     assert trace.zero_hop_gate.eligible is False
-    assert trace.zero_hop_gate.best is None
-    assert trace.zero_hop_gate.second_score == -1
+    assert trace.zero_hop_gate.page_id is None
+    assert trace.zero_hop_gate.best == "a"
+    assert trace.zero_hop_gate.score == 3
+    assert trace.zero_hop_gate.second_score == 0
+    assert trace.zero_hop_gate.cover == pytest.approx(3 / 7)
     assert trace.zero_hop_gate.n_query_tokens == len(trace.tokens)
     assert trace.seed_recall is not None
     assert trace.seed_recall.rrf

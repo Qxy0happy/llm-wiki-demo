@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import re
 import time
 from collections.abc import Sequence
@@ -16,7 +17,7 @@ from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from .cache_manager import build_static_prefix
+from .cache_manager import build_static_prefix, visible_texts
 from .config import RAW_DIR, env_api_key, env_model_name, trace_path
 from .errors import (
     DuplicateIdError,
@@ -39,8 +40,8 @@ from .models import (
     Config,
     GraphMetrics,
     Page,
-    PrefetchResult,
     PPRRankingEntry,
+    PrefetchResult,
     QueryResult,
     RawSourceResult,
     ReadPage,
@@ -776,18 +777,85 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _seam_zero_hop_gate(n_query_tokens: int) -> ZeroHopDecision:
-    """Non-eligible gate seam owned by the later 0-hop change."""
+def zero_hop_gate(
+    query: str,
+    l1_ids: Sequence[str],
+    pages: Sequence[Page],
+    config: Config,
+    *,
+    l0_ids: Sequence[str] | None = None,
+) -> ZeroHopDecision:
+    """Deterministic 0-hop gate (section 5.6).
 
-    return ZeroHopDecision(
-        eligible=False,
-        page_id=None,
-        score=0,
-        second_score=-1,
-        cover=0.0,
-        n_query_tokens=n_query_tokens,
-        best=None,
+    ``Q`` is the distinct token sequence of the query; every L1 page is scored
+    by how many of those tokens occur in its *visible* prefix text (rendered
+    title, body, and the same page's L0 summary).  The decision is eligible
+    only when the best score clears both configured thresholds and is strictly
+    greater than the runner-up.
+    """
+
+    query_tokens = list(dict.fromkeys(tokenize(query)))
+    n_query_tokens = len(query_tokens)
+    query_set = set(query_tokens)
+    page_by_id = {page.id: page for page in pages}
+    l1_pages = [page_by_id[page_id] for page_id in l1_ids if page_id in page_by_id]
+    if not l1_pages:
+        return ZeroHopDecision(
+            eligible=False,
+            page_id=None,
+            score=0,
+            second_score=-1,
+            cover=0.0,
+            n_query_tokens=n_query_tokens,
+            best=None,
+        )
+
+    l0_set = None if l0_ids is None else set(l0_ids)
+    scores: dict[str, int] = {}
+    for page in l1_pages:
+        title, summary, body = visible_texts(page, config.cache)
+        tokens = set(tokenize(title)) | set(tokenize(body))
+        if l0_set is None or page.id in l0_set:
+            tokens |= set(tokenize(summary))
+        scores[page.id] = len(query_set & tokens)
+
+    best = min(scores, key=lambda page_id: (-scores[page_id], page_id))
+    best_score = scores[best]
+    others = [score for page_id, score in scores.items() if page_id != best]
+    second_score = max(others) if others else -1
+    cover = (best_score / n_query_tokens) if n_query_tokens else 0.0
+    min_cover_matches = math.ceil(
+        config.cache.zero_hop_min_cover * n_query_tokens - 1e-9
     )
+    eligible = (
+        n_query_tokens > 0
+        and best_score >= config.cache.zero_hop_min_matches
+        and best_score >= min_cover_matches
+        and best_score > second_score
+    )
+    return ZeroHopDecision(
+        eligible=eligible,
+        page_id=best if eligible else None,
+        score=best_score,
+        second_score=second_score,
+        cover=cover,
+        n_query_tokens=n_query_tokens,
+        best=best,
+    )
+
+
+def render_zero_hop_answer(page: Page, query: str) -> str:
+    """Direct answer from one L1 page (section 6.5)."""
+
+    tokens = list(dict.fromkeys(tokenize(query)))
+    title = one_line(page.title) or page.id
+    summary = clip(one_line(page.summary), 160)
+    sentences = best_sentences(page.body, tokens, 2)
+    lines = [title, "", summary, ""]
+    lines.extend(sentences)
+    lines.append("## 引用")
+    lines.append(f"- [[{page.id}]]")
+    return "\n".join(lines)
 
 
 def decision_hash(trace: TraceEvent) -> str:
@@ -893,7 +961,70 @@ def run_query(
     prefix = build_static_prefix(pages, metrics, config)
 
     tokens = list(dict.fromkeys(tokenize(query)))
-    gate = _seam_zero_hop_gate(len(tokens))
+    gate = zero_hop_gate(query, prefix.l1_ids, pages, config, l0_ids=prefix.l0_ids)
+    cache = {
+        "prefix_sha256": prefix.sha256,
+        "prefix_bytes": prefix.bytes,
+        "l0_ids": list(prefix.l0_ids),
+        "l1_ids": list(prefix.l1_ids),
+    }
+
+    if gate.eligible and gate.page_id is not None:
+        page_by_id = {page.id: page for page in pages}
+        page = page_by_id[gate.page_id]
+        answer_started = time.perf_counter()
+        answer = render_zero_hop_answer(page, query)
+        citation = check_citations(answer, prefix.l1_ids, list(page_by_id))
+        answer_ms = (time.perf_counter() - answer_started) * 1000.0
+        timings = {
+            "prefetch": 0.0,
+            "seed_recall": 0.0,
+            "ppr": 0.0,
+            "listwise": 0.0,
+            "reads": 0.0,
+            "answer": answer_ms,
+            "total": (time.perf_counter() - started) * 1000.0,
+        }
+        trace = TraceEvent(
+            schema="wikimem.query_trace",
+            trace_version=1,
+            mode="mock",
+            query=query,
+            query_sha256=_sha256_text(query),
+            tokens=tokens,
+            n_tokens=len(tokens),
+            zero_hop=True,
+            hop=0,
+            zero_hop_gate=gate,
+            seed_recall=None,
+            ppr_ranking=None,
+            cards=[],
+            cache=cache,
+            card_total=0,
+            card_truncated=False,
+            listwise=None,
+            reads=[],
+            tool_calls={
+                "total": 0,
+                "prefetch_candidates": 0,
+                "read_wiki_pages": 0,
+                "read_raw_source": 0,
+            },
+            tool_rounds=0,
+            read_rounds=0,
+            citation=citation,
+            answer_sha256=_sha256_text(answer),
+            answer_chars=len(answer),
+            status="ok",
+            forced_reason=None,
+            error=None,
+            timing_ms=timings,
+            decision_sha256="",
+        )
+        trace = replace(trace, decision_sha256=decision_hash(trace))
+        if not no_trace:
+            write_trace(workspace, config, trace)
+        return QueryResult(answer=answer, trace=trace, status=trace.status)
 
     seed_started = time.perf_counter()
     recall = build_seed_recall(pages, embeddings, query, config)
@@ -978,12 +1109,7 @@ def run_query(
         seed_recall=recall,
         ppr_ranking=prefetch_result.ppr_ranking,
         cards=cards,
-        cache={
-            "prefix_sha256": prefix.sha256,
-            "prefix_bytes": prefix.bytes,
-            "l0_ids": list(prefix.l0_ids),
-            "l1_ids": list(prefix.l1_ids),
-        },
+        cache=cache,
         card_total=len(pages),
         card_truncated=len(pages) > card_limit,
         listwise={
