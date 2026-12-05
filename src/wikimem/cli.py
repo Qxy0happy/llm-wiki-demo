@@ -408,6 +408,28 @@ def _format_index_human(payload: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _format_ingest_human(payload: dict[str, Any]) -> str:
+    sha = payload["raw_sha256"]
+    short_sha = f"{sha[:8]}…" if sha else "(none)"
+    lines = [
+        f"WikiMem ingest · status={payload['status']}",
+        f"raw: {payload['raw_path']} sha256={short_sha}",
+        f"created: {_id_list(payload['created'])}",
+        f"updated: {_id_list(payload['updated'])}",
+        f"unchanged: {_id_list(payload['unchanged'])}",
+        f"moc_updated: {_id_list(payload['moc_updated'])}",
+        f"pending: {_id_list(payload['pending'])}",
+        (
+            f"removed_links={payload['removed_links']} "
+            f"repaired_anchors={payload['repaired_anchors']}"
+        ),
+        (f"cache: {payload['cache_status']} llm_calls={payload['llm_calls']}"),
+    ]
+    if payload["warnings"]:
+        lines.append("warnings: " + ", ".join(payload["warnings"]))
+    return "\n".join(lines)
+
+
 def _format_lint_human(payload: dict[str, Any]) -> str:
     summary = payload["summary"]
     graph = payload["graph"]
@@ -461,9 +483,7 @@ def _format_query_human(payload: dict[str, Any]) -> str:
     cards = trace.get("cards") or []
 
     def route_line(label: str, hits: list[dict[str, Any]], key: str) -> str:
-        rendered = ", ".join(
-            f"{hit['id']}={hit[key]:.4f}" for hit in hits
-        ) or "(none)"
+        rendered = ", ".join(f"{hit['id']}={hit[key]:.4f}" for hit in hits) or "(none)"
         return f"seeds {label}: {rendered}"
 
     lines = [
@@ -504,9 +524,12 @@ def _format_query_human(payload: dict[str, Any]) -> str:
     )
     citation = trace.get("citation") or {}
     lines.append(
-        "citation: cited=" + (", ".join(citation.get("cited") or []) or "(none)")
-        + " unread=" + (", ".join(citation.get("unread") or []) or "(none)")
-        + " unknown=" + (", ".join(citation.get("unknown") or []) or "(none)")
+        "citation: cited="
+        + (", ".join(citation.get("cited") or []) or "(none)")
+        + " unread="
+        + (", ".join(citation.get("unread") or []) or "(none)")
+        + " unknown="
+        + (", ".join(citation.get("unknown") or []) or "(none)")
     )
     lines.append("answer:")
     lines.append(payload["answer"])
@@ -616,8 +639,13 @@ def _dispatch(args: argparse.Namespace) -> int:
         if json_output:
             _write_json(payload)
         else:
-            sys.stdout.write(f"WikiMem ingest · status={payload['status']}\n")
-        return int(ExitCode.OK)
+            sys.stdout.write(_format_ingest_human(payload) + "\n")
+        if (
+            payload["status"] in ("written", "unchanged")
+            and payload["cache_status"] == "fresh"
+        ):
+            return int(ExitCode.OK)
+        return int(ExitCode.FAILURE)
 
     if command == "lint":
         from .compiler import run_lint

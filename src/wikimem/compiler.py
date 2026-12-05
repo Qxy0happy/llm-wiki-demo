@@ -9,13 +9,18 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+import yaml
+
+from .agent import prefetch_candidates
 from .cache_manager import build_static_prefix, cache_section
 from .config import (
     METRICS_FILE,
@@ -28,11 +33,14 @@ from .config import (
 from .errors import (
     DataError,
     DuplicateIdError,
+    InputError,
     InternalError,
     MissingCredentialError,
 )
 from .graph_engine import (
+    LINK_RE,
     PAGERANK_ALPHA,
+    alias_key,
     build_graph,
     compute_global_pagerank,
     compute_graph_metrics,
@@ -51,9 +59,16 @@ from .models import (
     LintFinding,
     LintReport,
     Page,
+    PrefetchResult,
     ScanResult,
+    SourceRef,
 )
-from .retrieval import ensure_mock_embeddings
+from .retrieval import (
+    build_mock_embeddings,
+    ensure_mock_embeddings,
+    load_mock_embeddings,
+)
+from .tokenizer import clip, one_line
 
 _CACHE_LOGGER = logging.getLogger("wikimem.cache")
 
@@ -316,8 +331,920 @@ def run_status(*, workspace: Path, config: Config, top_n: int) -> dict[str, Any]
     }
 
 
+# ---------------------------------------------------------------------------
+# ingest (section 7)
+# ---------------------------------------------------------------------------
+
+_RAW_MAX_FILE_BYTES = 1024 * 1024
+_RAW_MAX_N1_BYTES = 32768
+_RAW_SUFFIXES = (".md", ".txt")
+_MOCK_GENERATOR = "mock-v1"
+_FRONTMATTER_ORDER = (
+    "id",
+    "title",
+    "summary",
+    "sources",
+    "updated_at",
+    "aliases",
+    "generator",
+)
+_MAX_POOL = 20
+_MAX_RELATED = 3
+_MOC_MAX_LINKS = 2
+_TITLE_MAX = 80
+_SUMMARY_MAX = 120
+
+_ATX_H1_RE = re.compile(r"^#[ \t]+(.+?)[ \t]*#*[ \t]*$")
+_HEADING_RE = re.compile(r"^[ \t]{0,3}#{1,6}(?:[ \t]|$)")
+_HR_RE = re.compile(r"^[ \t]{0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$")
+_LIST_RE = re.compile(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+")
+_QUOTE_RE = re.compile(r"^[ \t]{0,3}>[ \t]?")
+_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_MD_LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+_HTML_TAG_RE = re.compile(r"<[^>]*>")
+_INLINE_MARK_RE = re.compile(r"[`*_~]+")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?；;])\s*|(?<=[A-Za-z0-9]\.)\s*")
+_MOC_HEADING = "## 相关页面"
+
+
+def _decode_ingest_raw(data: bytes) -> str:
+    """Section 2.3 N1: strip BOM, strict UTF-8, normalize line endings."""
+
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise InputError(
+            "raw file is not valid UTF-8", code="invalid_encoding"
+        ) from None
+    text = text.removeprefix("\ufeff")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _load_ingest_raw(workspace: Path, raw_file: str) -> tuple[str, str, str]:
+    """Validate one raw file and return ``(relative_path, N1_text, sha256)``."""
+
+    raw_root = (Path(workspace) / RAW_DIR).resolve()
+    candidate = Path(raw_file)
+    if not candidate.is_absolute():
+        candidate = Path(workspace) / candidate
+    try:
+        resolved = candidate.resolve()
+    except (OSError, RuntimeError):
+        raise InputError("raw file does not exist", code="raw_not_found") from None
+    if not resolved.is_relative_to(raw_root):
+        raise InputError("raw path is outside the raw/ directory", code="raw_not_found")
+    if not resolved.exists():
+        raise InputError("raw file does not exist", code="raw_not_found")
+    if resolved.is_dir():
+        raise InputError("raw path is a directory", code="is_directory")
+    if resolved.suffix.lower() not in _RAW_SUFFIXES:
+        raise InputError(
+            "raw file must end with .md or .txt", code="unsupported_raw_type"
+        )
+    if not resolved.is_file():
+        raise InputError("raw path is not a regular file", code="unsupported_raw_type")
+    try:
+        size = resolved.stat().st_size
+    except OSError:
+        raise InputError("raw file cannot be read", code="raw_not_found") from None
+    if size > _RAW_MAX_FILE_BYTES:
+        raise InputError("raw file exceeds 1 MiB", code="raw_too_large")
+    try:
+        data = resolved.read_bytes()
+    except OSError:
+        raise InputError("raw file cannot be read", code="raw_not_found") from None
+    text = _decode_ingest_raw(data)
+    n1_bytes = len(text.encode("utf-8"))
+    if n1_bytes > _RAW_MAX_N1_BYTES:
+        raise InputError(
+            "raw file exceeds 32768 bytes after normalisation",
+            code="raw_too_large",
+        )
+    if "\x00" in text:
+        raise InputError("raw file contains NUL bytes", code="not_text")
+    if not text.strip():
+        raise InputError("raw file is empty", code="empty_raw")
+    encoded = text.encode("utf-8")
+    raw_sha256 = hashlib.sha256(encoded).hexdigest()
+    try:
+        relative = resolved.relative_to(Path(workspace).resolve()).as_posix()
+    except ValueError:
+        raise InputError(
+            "raw path is outside the workspace", code="raw_not_found"
+        ) from None
+    return relative, text, raw_sha256
+
+
+def _require_real_ingest_credentials() -> None:
+    if env_api_key() is None:
+        raise MissingCredentialError(
+            "OPENAI_API_KEY is required for real-mode ingest",
+            hint="set OPENAI_API_KEY or pass --mock",
+        )
+    if env_model_name() is None:
+        raise MissingCredentialError(
+            "MODEL_NAME is required for real-mode ingest",
+            hint="set MODEL_NAME or pass --mock",
+        )
+    raise InternalError("real-mode ingest is not available in this build")
+
+
+def _compile_date() -> str:
+    """Ingest compile date: ``WIKIMEM_NOW`` (ISO 8601) else UTC today."""
+
+    configured = os.environ.get("WIKIMEM_NOW")
+    if configured is None or not configured.strip():
+        return datetime.now(timezone.utc).date().isoformat()
+    value = configured.strip()
+    if value.endswith(("Z", "z")):
+        value = value[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        raise InputError(
+            "WIKIMEM_NOW is not a valid ISO 8601 timestamp",
+            code="invalid_input",
+        ) from None
+    return parsed.date().isoformat()
+
+
+def _slugify(title: str) -> str:
+    """Section 7.3 slug: NFKC + casefold, ``_``/symbols to ``-``, max 64."""
+
+    text = unicodedata.normalize("NFKC", title).strip().casefold()
+    text = text.replace("_", "-")
+    text = re.sub(r"[^\w-]", "-", text)
+    text = re.sub(r"-{2,}", "-", text).strip("-")
+    if not text:
+        digest = hashlib.sha256(title.encode("utf-8")).hexdigest()[:8]
+        return f"page-{digest}"
+    return (
+        text[:64].rstrip("-")
+        or f"page-{hashlib.sha256(title.encode('utf-8')).hexdigest()[:8]}"
+    )
+
+
+def _suffixed_slug(base: str, suffix: str) -> str:
+    room = max(1, 64 - len(suffix))
+    return base[:room].rstrip("-") + suffix
+
+
+def _resolve_slug(workspace: Path, title: str, raw_sha256: str, ids: set[str]) -> str:
+    base = _slugify(title)
+    wiki = Path(workspace) / WIKI_DIR
+
+    def taken(candidate: str) -> bool:
+        return candidate in ids or (wiki / f"{candidate}.md").exists()
+
+    if not taken(base):
+        return base
+    for number in range(2, 102):
+        candidate = _suffixed_slug(base, f"-{number}")
+        if not taken(candidate):
+            return candidate
+    digest = hashlib.sha256((title + "\0" + raw_sha256).encode("utf-8")).hexdigest()[:8]
+    candidate = _suffixed_slug(base, f"-{digest}")
+    if not taken(candidate):
+        return candidate
+    raise DataError("no available slug for the new page", code="slug_exhausted")
+
+
+def _max_date(old: Any, compile_date: str) -> str:
+    if old is None or not str(old).strip():
+        return compile_date
+    return max(str(old), compile_date)
+
+
+def _source_hash_matches(page: Page, raw_path: str, raw_sha256: str) -> bool:
+    hashes = [source.sha256 for source in page.sources if source.path == raw_path]
+    return bool(hashes) and all(value == raw_sha256 for value in hashes)
+
+
+def _mock_title(text: str, stem: str) -> str:
+    for line in text.split("\n")[:40]:
+        match = _ATX_H1_RE.match(line)
+        if match:
+            value = one_line(match.group(1))
+            if value:
+                return value
+    return stem
+
+
+def _clean_prose_lines(text: str) -> list[str]:
+    """Strip fences, comments, headings, tables, rules, markers, and images."""
+
+    text = re.sub(r"(?s)<!--.*?-->", "", text)
+    rows: list[str] = []
+    fence: str | None = None
+    for line in text.split("\n"):
+        stripped = line.strip()
+        if fence is not None:
+            if stripped.startswith(fence):
+                fence = None
+            continue
+        if stripped.startswith(("```", "~~~")):
+            fence = stripped[:3]
+            continue
+        if _HEADING_RE.match(line) or _HR_RE.match(line):
+            continue
+        if stripped.startswith("|"):
+            continue
+        line = _QUOTE_RE.sub("", line)
+        line = _LIST_RE.sub("", line)
+        line = _MD_IMAGE_RE.sub("", line)
+        line = _MD_LINK_RE.sub(lambda match: match.group(1), line)
+        line = LINK_RE.sub(lambda match: match.group(3) or match.group(1) or "", line)
+        line = _HTML_TAG_RE.sub("", line)
+        line = _INLINE_MARK_RE.sub("", line)
+        rows.append(line)
+    return rows
+
+
+def _mock_sentences(rows: Sequence[str]) -> list[str]:
+    sentences: list[str] = []
+    blocks = re.split(r"\n[ \t]*\n", "\n".join(rows))
+    for block in blocks:
+        joined = " ".join(part.strip() for part in block.split("\n") if part.strip())
+        if not joined:
+            continue
+        for part in _SENTENCE_SPLIT_RE.split(joined):
+            value = one_line(part)
+            if len(value) >= 4:
+                sentences.append(value)
+    return sentences
+
+
+def _prose_head(text: str, limit: int = 1000) -> str:
+    return "\n".join(_clean_prose_lines(text)).strip()[:limit]
+
+
+def _mock_extract(text: str, stem: str) -> tuple[str, str, list[str]]:
+    """Section 7.4 mock extraction: title, summary, and 要点 bullets."""
+
+    title = _mock_title(text, stem)
+    rows = _clean_prose_lines(text)
+    sentences = _mock_sentences(rows)
+    summary = ""
+    if sentences:
+        summary = one_line(" ".join(sentences[:2]))
+        if len(summary) > 60:
+            summary = clip(summary, 60)
+    if not summary:
+        summary = one_line(" ".join(rows))[:120]
+    if not summary:
+        summary = title
+    points = [item for item in sentences[2:] if 8 <= len(item) <= 120][:3]
+    if not points:
+        points = [item for item in sentences if 8 <= len(item) <= 120][:3]
+    return title, summary, [clip(point, 80) for point in points]
+
+
+def _display_title(title: str) -> str:
+    value = one_line(title) or "未命名页面"
+    return clip(value, _TITLE_MAX)
+
+
+def _display_summary(summary: str, title: str) -> str:
+    value = one_line(summary) or one_line(title)
+    if not value:
+        value = "未命名页面"
+    return clip(value, _SUMMARY_MAX)
+
+
+def _source_dict(source: SourceRef) -> dict[str, Any]:
+    payload: dict[str, Any] = {"path": source.path, "sha256": source.sha256}
+    if source.lines is not None:
+        payload["lines"] = source.lines
+    return payload
+
+
+def _ordered_frontmatter(mapping: Mapping[str, Any]) -> dict[str, Any]:
+    ordered: dict[str, Any] = {}
+    for key in _FRONTMATTER_ORDER:
+        value = mapping.get(key)
+        if value is None or value == "":
+            continue
+        ordered[key] = value
+    for key in sorted(key for key in mapping if key not in _FRONTMATTER_ORDER):
+        value = mapping[key]
+        if value is not None:
+            ordered[key] = value
+    return ordered
+
+
+def _render_page_text(mapping: Mapping[str, Any], body: str) -> str:
+    frontmatter = yaml.safe_dump(
+        _ordered_frontmatter(mapping),
+        allow_unicode=True,
+        sort_keys=False,
+        default_flow_style=False,
+    )
+    trimmed = body.rstrip("\n")
+    if trimmed:
+        return f"---\n{frontmatter}---\n{trimmed}\n"
+    return f"---\n{frontmatter}---\n"
+
+
+def _split_page_text(text: str) -> tuple[dict[str, Any], str]:
+    lines = text.split("\n")
+    if not lines or lines[0].strip() != "---":
+        return {}, text
+    closing = None
+    for index in range(1, len(lines)):
+        if lines[index].strip() == "---":
+            closing = index
+            break
+    if closing is None:
+        return {}, text
+    payload = yaml.safe_load("\n".join(lines[1:closing]))
+    mapping = dict(payload) if isinstance(payload, Mapping) else {}
+    body = "\n".join(lines[closing + 1 :]).removeprefix("\n")
+    return mapping, body
+
+
+def _read_page_text(workspace: Path, page: Page) -> str:
+    try:
+        data = (Path(workspace) / page.path).read_bytes()
+    except OSError:
+        raise InternalError(
+            f"cannot read page {page.id}", code="write_failed"
+        ) from None
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise InternalError(
+            f"page {page.id} is not valid UTF-8", code="write_failed"
+        ) from None
+    return text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    """Write page bytes through ``.<name>.tmp`` plus ``os.replace``."""
+
+    path = Path(path)
+    temporary = path.with_name("." + path.name + ".tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary.write_bytes(text.encode("utf-8"))
+        os.replace(temporary, path)
+    except OSError:
+        temporary.unlink(missing_ok=True)
+        raise InternalError(f"cannot write {path.name}", code="write_failed") from None
+
+
+def _alias_table(pages: Sequence[Page]) -> dict[str, str]:
+    ordered = sorted(pages, key=lambda page: page.id)
+    table: dict[str, str] = {}
+    for page in ordered:
+        table.setdefault(alias_key(page.id), page.id)
+    for page in ordered:
+        stem = PurePosixPath(page.path).stem
+        if stem != page.id:
+            table.setdefault(alias_key(stem), page.id)
+    for page in ordered:
+        for alias in page.aliases:
+            if alias.strip():
+                table.setdefault(alias_key(alias), page.id)
+    return table
+
+
+def _rewrite_links(
+    body: str,
+    *,
+    page_id: str,
+    table: Mapping[str, str],
+    cap: int,
+) -> tuple[str, int, int]:
+    """Canonicalise resolved links; drop self/duplicate links and cap out-links."""
+
+    removed = 0
+    repaired = 0
+    kept: set[str] = set()
+    kept_count = 0
+
+    def replace(text: str) -> str:
+        nonlocal removed, repaired, kept_count
+
+        def repl(match: re.Match[str]) -> str:
+            nonlocal removed, repaired, kept_count
+            target = match.group(1).strip()
+            anchor = match.group(2)
+            display = match.group(3)
+            label = display if display else target
+            if not target:
+                return label
+            resolved = table.get(alias_key(target))
+            if resolved is None:
+                removed += 1
+                return label
+            if resolved == page_id:
+                return label
+            if resolved in kept or kept_count >= cap:
+                return label
+            kept.add(resolved)
+            kept_count += 1
+            if target != resolved:
+                repaired += 1
+            token = f"[[{resolved}"
+            if anchor and anchor.strip():
+                token += f"#{anchor}"
+            if display:
+                token += f"|{display}"
+            return token + "]]"
+
+        return LINK_RE.sub(repl, text)
+
+    output: list[str] = []
+    fence: str | None = None
+    for line in body.split("\n"):
+        stripped = line.strip()
+        if fence is not None:
+            if stripped.startswith(fence):
+                fence = None
+            output.append(line)
+            continue
+        if stripped.startswith(("```", "~~~")):
+            fence = stripped[:3]
+            output.append(line)
+            continue
+        parts = re.split(r"(`+[^`]*?`+)", line)
+        output.append(
+            "".join(part if part.startswith("`") else replace(part) for part in parts)
+        )
+    return "\n".join(output), removed, repaired
+
+
+def _mock_body(
+    *,
+    title: str,
+    summary: str,
+    points: Sequence[str],
+    related: Sequence[Any],
+    raw_path: str,
+    page_id: str,
+    table: Mapping[str, str],
+    cap: int,
+) -> tuple[str, int, int]:
+    parts = [f"# {title}", f"> {summary}"]
+    if points:
+        parts.append("## 要点\n" + "\n".join(f"- {point}" for point in points))
+    if related:
+        parts.append(
+            "## 关联\n"
+            + "\n".join(f"- [[{card.id}]] — {card.title}" for card in related)
+        )
+    parts.append(f"## 溯源\n- {raw_path}")
+    body = "\n\n".join(parts)
+    return _rewrite_links(body, page_id=page_id, table=table, cap=cap)
+
+
+def _moc_entry(page_id: str, summary: str, title: str) -> str:
+    text = one_line(summary)
+    parts = _SENTENCE_SPLIT_RE.split(text) if text else []
+    first = parts[0].strip().rstrip("。！？!?；;.") if parts else ""
+    if not first:
+        first = one_line(title)
+    if not first:
+        first = page_id
+    if len(first) > 40:
+        first = clip(first, 40)
+    return f"- [[{page_id}]] — {first}"
+
+
+def _insert_moc_entry(body: str, entry: str) -> str:
+    lines = body.rstrip("\n").split("\n")
+    heading = None
+    for index, line in enumerate(lines):
+        if line.strip() == _MOC_HEADING:
+            heading = index
+            break
+    if heading is None:
+        block = f"{_MOC_HEADING}\n{entry}"
+        if lines == [""]:
+            return block + "\n"
+        return "\n".join(lines).rstrip("\n") + "\n\n" + block + "\n"
+    end = len(lines)
+    for index in range(heading + 1, len(lines)):
+        if re.match(r"^##\s", lines[index]):
+            end = index
+            break
+    insert_at = end
+    while insert_at - 1 > heading and not lines[insert_at - 1].strip():
+        insert_at -= 1
+    lines.insert(insert_at, entry)
+    return "\n".join(lines) + "\n"
+
+
+def _append_moc_link(
+    workspace: Path,
+    moc: Page,
+    entry: str,
+    compile_date: str,
+) -> bool:
+    text = _read_page_text(workspace, moc)
+    mapping, body = _split_page_text(text)
+    updated = dict(mapping)
+    updated["updated_at"] = _max_date(mapping.get("updated_at"), compile_date)
+    rendered = _render_page_text(updated, _insert_moc_entry(body, entry))
+    if rendered == text:
+        return False
+    _atomic_write(Path(workspace) / moc.path, rendered)
+    return True
+
+
+def _update_moc_provenance(
+    workspace: Path,
+    moc: Page,
+    raw_path: str,
+    raw_sha256: str,
+    compile_date: str,
+) -> bool:
+    text = _read_page_text(workspace, moc)
+    mapping, body = _split_page_text(text)
+    sources = []
+    for item in mapping.get("sources") or []:
+        if not isinstance(item, Mapping):
+            continue
+        source = dict(item)
+        if source.get("path") == raw_path:
+            source["sha256"] = raw_sha256
+        sources.append(source)
+    updated = dict(mapping)
+    updated["sources"] = sources
+    updated["updated_at"] = _max_date(mapping.get("updated_at"), compile_date)
+    rendered = _render_page_text(updated, body)
+    if rendered == text:
+        return False
+    _atomic_write(Path(workspace) / moc.path, rendered)
+    return True
+
+
+def _render_content_update(
+    workspace: Path,
+    page: Page,
+    fields: Mapping[str, Any],
+    body: str,
+    compile_date: str,
+) -> str | None:
+    text = _read_page_text(workspace, page)
+    mapping, _old_body = _split_page_text(text)
+    old_updated = mapping.get("updated_at")
+    merged = dict(mapping)
+    merged.update(fields)
+    provisional = dict(merged)
+    provisional["updated_at"] = str(old_updated) if old_updated else compile_date
+    if _render_page_text(provisional, body) == text:
+        return None
+    merged["updated_at"] = _max_date(old_updated, compile_date)
+    return _render_page_text(merged, body)
+
+
+def _mock_update_eligible(page: Page, raw_path: str) -> bool:
+    return (
+        page.generator == _MOCK_GENERATOR
+        and len(page.sources) == 1
+        and page.sources[0].path == raw_path
+    )
+
+
+def _cache_is_fresh(workspace: Path, scan: ScanResult) -> bool:
+    metrics = read_graph_metrics(workspace)
+    if not _metrics_match(metrics, scan):
+        return False
+    try:
+        load_mock_embeddings(workspace, scan.pages)
+    except DataError:
+        return False
+    return True
+
+
+def _select_mocs(
+    *,
+    page_id: str,
+    pages: Sequence[Page],
+    metrics: GraphMetrics,
+    pool: Sequence[Page],
+    card_ids: set[str],
+    ppr_scores: Mapping[str, float],
+    pagerank: Mapping[str, float],
+    edges: set[tuple[str, str]],
+) -> list[Page]:
+    candidates: list[Page] = []
+    seen: set[str] = set()
+    linked = [
+        page
+        for page in pages
+        if metrics.node_role.get(page.id) == ROLE_MOC
+        and page.id != page_id
+        and (page.id, page_id) in edges
+    ]
+    if linked:
+        linked.sort(key=lambda page: (-pagerank.get(page.id, 0.0), page.id))
+        for page in linked:
+            if page.id not in seen:
+                seen.add(page.id)
+                candidates.append(page)
+    else:
+        cards = [
+            page
+            for page in pool
+            if page.id != page_id
+            and page.id in card_ids
+            and metrics.node_role.get(page.id) == ROLE_MOC
+        ]
+        cards.sort(key=lambda page: (-ppr_scores.get(page.id, 0.0), page.id))
+        for page in cards:
+            if page.id not in seen:
+                seen.add(page.id)
+                candidates.append(page)
+    candidates.sort(key=lambda page: (-pagerank.get(page.id, 0.0), page.id))
+    return candidates[:_MOC_MAX_LINKS]
+
+
 def run_ingest(*, workspace: Path, config: Config, raw_file: str) -> IngestReport:
-    raise InternalError("ingest is not implemented yet")
+    """Compile one raw document into the wiki (section 7)."""
+
+    workspace = Path(workspace)
+    raw_path, text, raw_sha256 = _load_ingest_raw(workspace, raw_file)
+    if not config.mock:
+        _require_real_ingest_credentials()
+    compile_date = _compile_date()
+    stem = PurePosixPath(raw_path).stem
+    title_candidate = _mock_title(text, stem)
+
+    wiki = workspace / WIKI_DIR
+    if not wiki.is_dir():
+        wiki.mkdir(parents=True, exist_ok=True)
+    scan = scan_wiki(workspace)
+    if scan.duplicate_ids:
+        raise DuplicateIdError(
+            "duplicate page id: " + ", ".join(scan.duplicate_ids),
+            hint="give every page a unique id and filename stem",
+        )
+    wiki_state_before = scan.wiki_state_hash
+    pages_by_id = {page.id: page for page in scan.pages}
+
+    owners = [
+        page for page in scan.pages if any(s.path == raw_path for s in page.sources)
+    ]
+    matching = [
+        page for page in owners if _source_hash_matches(page, raw_path, raw_sha256)
+    ]
+    stale = [page for page in owners if page.id not in {p.id for p in matching}]
+    if owners and not stale:
+        cache_status = "fresh" if _cache_is_fresh(workspace, scan) else "stale"
+        return IngestReport(
+            status="unchanged",
+            raw_path=raw_path,
+            raw_sha256=raw_sha256,
+            wiki_state_before=wiki_state_before,
+            wiki_state_after=wiki_state_before,
+            unchanged=sorted(page.id for page in owners),
+            cache_status=cache_status,
+            llm_calls=0,
+        )
+
+    if scan.pages:
+        metrics = read_graph_metrics(workspace)
+        if metrics is None or not _metrics_match(metrics, scan):
+            metrics, _ = compute_graph_metrics(
+                scan.pages,
+                scan.edges,
+                wiki_state_hash=scan.wiki_state_hash,
+                content_digest=scan.content_digest,
+            )
+        embeddings = build_mock_embeddings(scan.pages)
+        query = title_candidate + "\n" + _prose_head(text)
+        prefetch = prefetch_candidates(
+            query,
+            pages=scan.pages,
+            metrics=metrics,
+            embeddings=embeddings,
+            edges=scan.edges,
+            config=config,
+        )
+    else:
+        metrics = GraphMetrics(
+            wiki_state_hash=scan.wiki_state_hash,
+            content_digest=scan.content_digest,
+        )
+        prefetch = PrefetchResult()
+    pagerank = metrics.pagerank
+    recall = prefetch.seed_recall
+    seeds_present = bool(recall is not None and recall.rrf)
+    ppr_scores = {entry.id: entry.ppr_score for entry in (prefetch.ppr_ranking or [])}
+    table = _alias_table(scan.pages)
+    cap = 3 if config.mock else 12
+    edges = {(source, target) for source, target in scan.edges}
+
+    pool_ids: list[str] = []
+    for page in sorted(owners, key=lambda page: (-pagerank.get(page.id, 0.0), page.id)):
+        if page.id not in pool_ids:
+            pool_ids.append(page.id)
+    for card in prefetch.cards:
+        if card.id not in pool_ids:
+            pool_ids.append(card.id)
+    pool = [
+        pages_by_id[page_id]
+        for page_id in pool_ids[:_MAX_POOL]
+        if page_id in pages_by_id
+    ]
+    card_ids = {card.id for card in prefetch.cards}
+
+    def related_for(page_id: str) -> list[Any]:
+        if not seeds_present:
+            return []
+        return [card for card in prefetch.cards if card.id != page_id][:_MAX_RELATED]
+
+    created: list[str] = []
+    updated: list[str] = []
+    moc_updated: list[str] = []
+    pending: list[str] = []
+    removed_links = 0
+    repaired_anchors = 0
+    content_writes = 0
+    moc_writes = 0
+    total_writes = 0
+    targets: list[tuple[str, str, str]] = []
+    max_content = config.ingest.max_content_writes
+    max_moc = config.ingest.max_moc_writes
+    max_files = 4
+
+    def attempt_content_update(page: Page) -> bool:
+        nonlocal content_writes, total_writes, removed_links, repaired_anchors
+        if content_writes >= max_content or total_writes >= max_files:
+            pending.append(page.id)
+            return False
+        if not _mock_update_eligible(page, raw_path):
+            pending.append(page.id)
+            return False
+        extracted_title, extracted_summary, points = _mock_extract(text, stem)
+        display_title = _display_title(extracted_title)
+        display_summary = _display_summary(extracted_summary, extracted_title)
+        body, removed, repaired = _mock_body(
+            title=display_title,
+            summary=display_summary,
+            points=points,
+            related=related_for(page.id),
+            raw_path=raw_path,
+            page_id=page.id,
+            table=table,
+            cap=cap,
+        )
+        fields = {
+            "title": display_title,
+            "summary": display_summary,
+            "sources": [_source_dict(SourceRef(raw_path, raw_sha256))],
+            "generator": _MOCK_GENERATOR,
+        }
+        rendered = _render_content_update(workspace, page, fields, body, compile_date)
+        if rendered is None:
+            return False
+        _atomic_write(workspace / page.path, rendered)
+        updated.append(page.id)
+        content_writes += 1
+        total_writes += 1
+        removed_links += removed
+        repaired_anchors += repaired
+        targets.append((page.id, display_summary, display_title))
+        return True
+
+    if owners:
+        for owner in sorted(
+            stale, key=lambda page: (-pagerank.get(page.id, 0.0), page.id)
+        ):
+            role = metrics.node_role.get(owner.id, ROLE_CORE)
+            if role == ROLE_MOC:
+                if moc_writes >= max_moc or total_writes >= max_files:
+                    pending.append(owner.id)
+                    continue
+                if _update_moc_provenance(
+                    workspace, owner, raw_path, raw_sha256, compile_date
+                ):
+                    moc_updated.append(owner.id)
+                    moc_writes += 1
+                    total_writes += 1
+                continue
+            attempt_content_update(owner)
+    else:
+        exact_key = alias_key(title_candidate)
+        matches = [
+            page
+            for page in scan.pages
+            if metrics.node_role.get(page.id) != ROLE_MOC
+            and alias_key(page.title) == exact_key
+        ]
+        matches.sort(key=lambda page: (-ppr_scores.get(page.id, 0.0), page.id))
+        if matches:
+            attempt_content_update(matches[0])
+        else:
+            page_id = _resolve_slug(
+                workspace, title_candidate, raw_sha256, set(pages_by_id)
+            )
+            extracted_title, extracted_summary, points = _mock_extract(text, stem)
+            display_title = _display_title(extracted_title)
+            display_summary = _display_summary(extracted_summary, extracted_title)
+            body, removed, repaired = _mock_body(
+                title=display_title,
+                summary=display_summary,
+                points=points,
+                related=related_for(page_id),
+                raw_path=raw_path,
+                page_id=page_id,
+                table=table,
+                cap=cap,
+            )
+            mapping = {
+                "id": page_id,
+                "title": display_title,
+                "summary": display_summary,
+                "sources": [_source_dict(SourceRef(raw_path, raw_sha256))],
+                "updated_at": compile_date,
+                "generator": _MOCK_GENERATOR,
+            }
+            _atomic_write(wiki / f"{page_id}.md", _render_page_text(mapping, body))
+            created.append(page_id)
+            content_writes += 1
+            total_writes += 1
+            removed_links += removed
+            repaired_anchors += repaired
+            targets.append((page_id, display_summary, display_title))
+
+    forward_refs = {
+        (link.source_id, alias_key(link.target)) for link in scan.dead_links
+    }
+    if seeds_present:
+        appended: set[tuple[str, str]] = set()
+        for page_id, summary, title in targets:
+            if moc_writes >= max_moc or total_writes >= max_files:
+                break
+            for moc in _select_mocs(
+                page_id=page_id,
+                pages=scan.pages,
+                metrics=metrics,
+                pool=pool,
+                card_ids=card_ids,
+                ppr_scores=ppr_scores,
+                pagerank=pagerank,
+                edges=edges,
+            ):
+                if moc_writes >= max_moc or total_writes >= max_files:
+                    break
+                key = (moc.id, page_id)
+                if key in edges or key in appended:
+                    continue
+                if (moc.id, alias_key(page_id)) in forward_refs:
+                    continue
+                entry = _moc_entry(page_id, summary, title)
+                if _append_moc_link(workspace, moc, entry, compile_date):
+                    appended.add(key)
+                    moc_updated.append(moc.id)
+                    moc_writes += 1
+                    total_writes += 1
+
+    if total_writes:
+        refreshed = scan_wiki(workspace)
+        wiki_state_after = refreshed.wiki_state_hash
+        try:
+            metrics_after, _ = compute_graph_metrics(
+                refreshed.pages,
+                refreshed.edges,
+                wiki_state_hash=refreshed.wiki_state_hash,
+                content_digest=refreshed.content_digest,
+            )
+            write_graph_metrics(workspace, metrics_after)
+            ensure_mock_embeddings(workspace, refreshed.pages)
+            cache_status = "fresh"
+        except (OSError, InternalError):
+            cache_status = "stale"
+    else:
+        wiki_state_after = wiki_state_before
+        cache_status = "fresh" if _cache_is_fresh(workspace, scan) else "stale"
+
+    if pending:
+        status = "partial"
+    elif total_writes:
+        status = "written"
+    else:
+        status = "unchanged"
+
+    return IngestReport(
+        status=status,
+        raw_path=raw_path,
+        raw_sha256=raw_sha256,
+        wiki_state_before=wiki_state_before,
+        wiki_state_after=wiki_state_after,
+        created=sorted(created),
+        updated=sorted(updated),
+        unchanged=sorted(page.id for page in matching),
+        moc_updated=list(dict.fromkeys(moc_updated)),
+        pending=sorted(pending),
+        removed_links=removed_links,
+        repaired_anchors=repaired_anchors,
+        warnings=[],
+        cache_status=cache_status,
+        llm_calls=0,
+    )
 
 
 # ---------------------------------------------------------------------------
