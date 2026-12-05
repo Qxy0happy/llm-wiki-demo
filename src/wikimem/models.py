@@ -467,6 +467,7 @@ class ScanResult:
     content_digest: str = ""
     edges: list[tuple[NodeID, NodeID]] = field(default_factory=list)
     alias_shadowed: list[str] = field(default_factory=list)
+    all_pages: list[Page] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -478,6 +479,7 @@ class ScanResult:
             "content_digest": self.content_digest,
             "edges": [[source, target] for source, target in self.edges],
             "alias_shadowed": list(self.alias_shadowed),
+            "all_pages": [page.to_dict() for page in self.all_pages],
         }
 
 
