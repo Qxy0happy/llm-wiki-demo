@@ -364,6 +364,7 @@ def scan_wiki(workspace: Path) -> ScanResult:
     unique_hashes = {page.id: raw_hashes[page.id] for page in unique}
     return ScanResult(
         pages=unique,
+        all_pages=sorted(pages, key=lambda page: (page.id, page.path)),
         dead_links=dead,
         skipped=skipped,
         duplicate_ids=duplicate_ids,

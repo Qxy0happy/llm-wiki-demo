@@ -400,9 +400,10 @@ def _format_index_human(payload: dict[str, Any]) -> str:
     roles = hits["roles"]
     sha = cache["prefix_sha256"]
     short_sha = f"{sha[:6]}…{sha[-4:]}" if sha else "(none)"
-    top = ", ".join(
-        f"{entry['id']}={entry['score']:.4f}" for entry in pagerank["top"]
-    ) or "(none)"
+    top = (
+        ", ".join(f"{entry['id']}={entry['score']:.4f}" for entry in pagerank["top"])
+        or "(none)"
+    )
     lines = [
         f"WikiMem index · mock={'true' if payload['mock'] else 'false'} "
         f"status={payload['status']}",
@@ -435,6 +436,46 @@ def _format_index_human(payload: dict[str, Any]) -> str:
         lines.append(f"skipped: {len(payload['skipped'])}")
     if payload["warnings"]:
         lines.append("warnings: " + ", ".join(payload["warnings"]))
+    return "\n".join(lines)
+
+
+def _format_lint_human(payload: dict[str, Any]) -> str:
+    summary = payload["summary"]
+    graph = payload["graph"]
+    lines = [
+        (
+            f"WikiMem lint · fatal={summary['fatal']} error={summary['error']} "
+            f"warning={summary['warning']} info={summary['info']}"
+        ),
+        (
+            f"graph: nodes={graph['nodes']} edges={graph['edges']} "
+            f"available={'true' if graph['graph_available'] else 'false'} "
+            f"pagerank_converged={'true' if graph['pagerank_converged'] else 'false'}"
+        ),
+    ]
+    findings = payload["findings"]
+    if not findings:
+        lines.append("findings: (none)")
+    else:
+        lines.append(f"findings: {len(findings)}")
+        for finding in findings:
+            location = []
+            if finding["page_id"] is not None:
+                location.append(f"page={finding['page_id']}")
+            if finding["file"] is not None:
+                location.append(f"file={finding['file']}")
+            if finding["line"] is not None:
+                location.append(f"line={finding['line']}")
+            prefix = " ".join(location)
+            suffix = f" {prefix}" if prefix else ""
+            lines.append(
+                f"  {finding['severity'].upper()} {finding['code']}"
+                f"{suffix} — {finding['message']}"
+            )
+    suppressed = payload["suppressed"]
+    if suppressed:
+        pairs = ", ".join(f"{code}={count}" for code, count in suppressed.items())
+        lines.append(f"suppressed: {pairs}")
     return "\n".join(lines)
 
 
@@ -530,12 +571,12 @@ def _dispatch(args: argparse.Namespace) -> int:
         if json_output:
             _write_json(payload)
         else:
-            summary = payload.get("summary", {})
-            sys.stdout.write(
-                f"WikiMem lint · fatal={summary.get('fatal', 0)} "
-                f"error={summary.get('error', 0)} warning={summary.get('warning', 0)} "
-                f"info={summary.get('info', 0)}\n"
-            )
+            sys.stdout.write(_format_lint_human(payload) + "\n")
+        summary = payload["summary"]
+        if summary["fatal"] or summary["error"]:
+            return int(ExitCode.DATA)
+        if bool(args.strict) and summary["warning"]:
+            return int(ExitCode.FAILURE)
         return int(ExitCode.OK)
 
     raise UsageError(f"unknown command: {command}", code="invalid_option")

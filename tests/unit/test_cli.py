@@ -201,12 +201,6 @@ def test_query_top_n_upper_bound(tmp_path: Path) -> None:
 
 def test_unimplemented_commands_report_internal_error(tmp_path: Path) -> None:
     workspace = empty_workspace(tmp_path)
-    for command in ("lint",):
-        result = run_cli(command, "--mock", "--json", cwd=workspace)
-        assert result.returncode == 4
-        payload = parse_single_json_document(result.stdout)
-        assert payload["command"] == command
-        assert payload["error"]["code"] == "internal"
     result = run_cli("query", "hello", "--mock", "--json", cwd=workspace)
     assert result.returncode == 4
     assert parse_single_json_document(result.stdout)["error"]["code"] == "internal"
