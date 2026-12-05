@@ -208,8 +208,8 @@ def test_query_without_index_reports_stale_cache(tmp_path: Path) -> None:
     assert "wikimem index" in payload["error"]["hint"]
 
 
-def test_ingest_still_reports_internal_error(tmp_path: Path) -> None:
+def test_ingest_missing_raw_reports_input_error(tmp_path: Path) -> None:
     workspace = empty_workspace(tmp_path)
     result = run_cli("ingest", "raw/a.txt", "--mock", "--json", cwd=workspace)
-    assert result.returncode == 4
-    assert parse_single_json_document(result.stdout)["error"]["code"] == "internal"
+    assert result.returncode == 2
+    assert parse_single_json_document(result.stdout)["error"]["code"] == "raw_not_found"

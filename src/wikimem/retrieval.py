@@ -223,6 +223,14 @@ def _write_npz(path: Path, payload: _Payload) -> None:
         raise InternalError("cannot write embeddings", code="write_failed") from None
 
 
+def build_mock_embeddings(pages: Sequence[Page]) -> EmbeddingTable:
+    """Build the deterministic mock table in memory without touching the cache."""
+
+    return _table_from_payload(
+        build_mock_payload(pages), rebuilt=True, reason="in_memory"
+    )
+
+
 def ensure_mock_embeddings(workspace: Path, pages: Sequence[Page]) -> EmbeddingTable:
     """Reuse or atomically rebuild ``.wikimem/embeddings.npz``; never raise on corruption."""
 
