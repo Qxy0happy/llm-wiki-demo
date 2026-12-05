@@ -300,6 +300,214 @@ def load_mock_embeddings(workspace: Path, pages: Sequence[Page]) -> EmbeddingTab
 
 
 # ---------------------------------------------------------------------------
+# Real-mode embeddings (identity keyed by model/dim; rows reused by text hash)
+# ---------------------------------------------------------------------------
+
+
+def _ordered_embedding_inputs(
+    pages: Sequence[Page],
+) -> tuple[list[str], list[str], list[str]]:
+    ordered = sorted(pages, key=lambda page: page.id)
+    ids = [page.id for page in ordered]
+    texts = [embed_text(page) for page in ordered]
+    hashes = [hashlib.sha256(text.encode("utf-8")).hexdigest() for text in texts]
+    return ids, texts, hashes
+
+
+def _real_content_hash(
+    model: str, dim: int, ids: Sequence[str], hashes: Sequence[str]
+) -> str:
+    payload = {
+        "format_version": EMBEDDINGS_FORMAT_VERSION,
+        "mode": "openai",
+        "model": model,
+        "dim": int(dim),
+        "ids": list(ids),
+        "hashes": list(hashes),
+    }
+    encoded = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _real_identity_reason(stored: dict[str, Any], model: str, dim: int) -> str | None:
+    if (
+        stored["format_version"] != EMBEDDINGS_FORMAT_VERSION
+        or stored["mode"] != "openai"
+        or stored["model"] != model
+        or stored["dim"] != dim
+        or stored["tokenizer_version"] != TOKENIZER_VERSION
+        or stored["vocab"]
+    ):
+        return "incompatible"
+    if stored["vectors"].shape[1:] != (dim,):
+        return "corrupt"
+    return None
+
+
+def _write_real_npz(
+    path: Path,
+    *,
+    model: str,
+    dim: int,
+    ids: Sequence[str],
+    hashes: Sequence[str],
+    vectors: np.ndarray,
+    content_hash: str,
+) -> None:
+    temporary = path.with_name(path.name + ".tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(temporary, "wb") as handle:
+            np.savez(
+                handle,
+                format_version=np.int64(EMBEDDINGS_FORMAT_VERSION),
+                mode=np.array("openai"),
+                model=np.array(model),
+                dim=np.int64(dim),
+                tokenizer_version=np.array(TOKENIZER_VERSION),
+                ids=np.array(ids, dtype=str),
+                hashes=np.array(hashes, dtype=str),
+                vocab=np.array([], dtype=str),
+                vectors=np.asarray(vectors, dtype=np.float64),
+                content_hash=np.array(content_hash),
+            )
+        os.replace(temporary, path)
+    except OSError:
+        raise InternalError("cannot write embeddings", code="write_failed") from None
+
+
+def ensure_real_embeddings(
+    workspace: Path,
+    pages: Sequence[Page],
+    adapter: Any,
+    config: Config,
+) -> EmbeddingTable:
+    """Reuse rows whose text hash is unchanged, embed the rest, write atomically."""
+
+    path = Path(workspace) / EMBEDDINGS_FILE
+    model = config.embedding.model
+    dim = int(config.embedding.dim)
+    ids, texts, hashes = _ordered_embedding_inputs(pages)
+
+    stored = _read_npz(path)
+    reason: str | None
+    reusable: dict[str, np.ndarray] = {}
+    if stored is None:
+        reason = "missing" if not path.exists() else "corrupt"
+    else:
+        reason = _real_identity_reason(stored, model, dim)
+        if reason is None and stored["vectors"].shape[0] != len(stored["ids"]):
+            reason = "corrupt"
+        if reason is None:
+            reusable = {
+                page_id: stored["vectors"][row]
+                for row, page_id in enumerate(stored["ids"])
+            }
+            stored_hashes = dict(zip(stored["ids"], stored["hashes"]))
+            if all(
+                stored_hashes.get(page_id) == digest
+                for page_id, digest in zip(ids, hashes)
+            ):
+                return EmbeddingTable(
+                    mode="openai",
+                    model=model,
+                    dim=dim,
+                    ids=ids,
+                    hashes=hashes,
+                    vocab=[],
+                    vectors=stored["vectors"],
+                    content_hash=stored["content_hash"],
+                    rebuilt=False,
+                    reason=None,
+                )
+            reason = "stale"
+
+    stored_hashes = (
+        dict(zip(stored["ids"], stored["hashes"]))
+        if stored is not None and reusable
+        else {}
+    )
+    needs_embedding = [
+        (position, text)
+        for position, (page_id, text, digest) in enumerate(zip(ids, texts, hashes))
+        if stored_hashes.get(page_id) != digest
+    ]
+    vectors = np.zeros((len(ids), dim), dtype=np.float64)
+    for position, page_id in enumerate(ids):
+        if page_id in reusable:
+            vectors[position] = reusable[page_id]
+    if needs_embedding:
+        embedded = adapter.embed([text for _position, text in needs_embedding])
+        for row, (position, _text) in enumerate(needs_embedding):
+            vectors[position] = embedded[row]
+
+    content_hash = _real_content_hash(model, dim, ids, hashes)
+    _write_real_npz(
+        path,
+        model=model,
+        dim=dim,
+        ids=ids,
+        hashes=hashes,
+        vectors=vectors,
+        content_hash=content_hash,
+    )
+    return EmbeddingTable(
+        mode="openai",
+        model=model,
+        dim=dim,
+        ids=ids,
+        hashes=hashes,
+        vocab=[],
+        vectors=vectors,
+        content_hash=content_hash,
+        rebuilt=True,
+        reason=reason,
+    )
+
+
+def load_real_embeddings(
+    workspace: Path, pages: Sequence[Page], config: Config
+) -> EmbeddingTable:
+    """Load a real-mode table for ``query``; mismatches raise ``stale_index``."""
+
+    path = Path(workspace) / EMBEDDINGS_FILE
+    model = config.embedding.model
+    dim = int(config.embedding.dim)
+    ids, _texts, hashes = _ordered_embedding_inputs(pages)
+    stored = _read_npz(path)
+    if stored is None:
+        reason = "missing" if not path.exists() else "damaged"
+        raise StaleMetricsError(
+            f"embeddings cache is {reason}",
+            hint="run 'wikimem index' to rebuild the caches",
+        )
+    reason = _real_identity_reason(stored, model, dim)
+    if reason is None and stored["vectors"].shape[0] != len(stored["ids"]):
+        reason = "damaged"
+    if reason is None and (stored["ids"] != ids or stored["hashes"] != hashes):
+        reason = "stale"
+    if reason is not None:
+        raise StaleMetricsError(
+            f"embeddings cache is {reason}",
+            hint="run 'wikimem index' to rebuild the caches",
+        )
+    return EmbeddingTable(
+        mode="openai",
+        model=model,
+        dim=dim,
+        ids=stored["ids"],
+        hashes=stored["hashes"],
+        vocab=[],
+        vectors=stored["vectors"],
+        content_hash=stored["content_hash"],
+        rebuilt=False,
+        reason=None,
+    )
+
+
+# ---------------------------------------------------------------------------
 # BM25 route (section 4.2)
 # ---------------------------------------------------------------------------
 
